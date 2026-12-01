@@ -139,4 +139,5 @@ def sync(sqlite_conn, changed_tables):
                 'INSERT INTO public.' + _ident(remote) + ' (' + column_sql + ') VALUES (' + marks +
                 ') ON CONFLICT (' + key_sql + ')' + conflict
             )
-            pg.executemany(statement, [tuple(row) for row in rows])
+            with pg.cursor() as cursor:
+                cursor.executemany(statement, [tuple(row) for row in rows])
