@@ -19,10 +19,13 @@ if not ENGINE.exists():
     choices = sorted((Path.home() / "Downloads").glob("Reunioes_JT_R6*.zip"),key=lambda p:p.stat().st_mtime,reverse=True)
     if not choices: sys.exit("Salve o ZIP da R6 em Downloads para instalar o acesso aos dados.")
     with zipfile.ZipFile(choices[0]) as z: ENGINE.write_bytes(z.read(ENGINE.name))
-if not (ROOT/"jpm.sqlite3").exists(): sys.exit("Execute na pasta do jpm.sqlite3.")
+REMOTE_PERSISTENCE=os.environ.get('JPM_REMOTE_PERSISTENCE')=='1'
+LOCAL_DB=Path(os.environ.get('JPM_DB_PATH',str(ROOT/'jpm.sqlite3')))
+if not REMOTE_PERSISTENCE and not LOCAL_DB.exists(): sys.exit("Execute na pasta do jpm.sqlite3 ou configure a persistência PostgreSQL da JT API.")
 sys.path.insert(0,str(ENGINE))
 if (ROOT/".env").exists(): os.environ.setdefault("JPM_ENV_FILE",str(ROOT/".env"))
 import app, ficha, operacional, apresentacao
+import persistencia
 from indicadores import METRICS, fmt, e, week, today
 from reuniao_diaria import week_goals, number, raw
 
@@ -251,7 +254,7 @@ def pg_credentials():
     envfile=Path(os.environ.get('JPM_ENV_FILE',str(ROOT/'.env')))
     env=operacional.load_env(envfile) if envfile.is_file() else {}
     key=os.environ.get('JT_API_KEY') or env.get('JT_API_KEY')
-    url=(os.environ.get('JPM_API_URL') or env.get('JPM_API_URL') or 'http://192.168.56.10:8000').strip().rstrip('/')
+    url=(os.environ.get('JPM_API_URL') or os.environ.get('JT_API_URL') or env.get('JPM_API_URL') or env.get('JT_API_URL') or 'http://192.168.56.10:8000').strip().rstrip('/')
     parsed=urllib.parse.urlparse(url)
     if not key:raise ValueError('JT_API_KEY ausente no .env da pasta JT-Performance.')
     if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or (parsed.scheme=='http' and parsed.hostname not in ('192.168.56.10','127.0.0.1','localhost')):raise ValueError('JPM_API_URL inválida para acesso autenticado.')
@@ -705,7 +708,7 @@ class Portal(original):
                     r=c.execute('SELECT status,reason FROM attendance_jt WHERE day=? AND uid=?',(iso(d),uid)).fetchone()
                     if (tuple(r) if r else ('',''))!=(f['prior'],f['oldreason']):raise ValueError('Presença já alterada. Atualize a tela.')
                     save_pg_attendance(d,uid,st,reason,self.u['id'],f['prior'],f['oldreason'])
-                    c.execute('INSERT OR REPLACE INTO attendance_jt VALUES(?,?,?,?,?)',(iso(d),uid,st,reason,self.u['id']))
+                    c.execute('INSERT INTO attendance_jt(day,uid,status,reason,actor) VALUES(?,?,?,?,?) ON CONFLICT(day,uid) DO UPDATE SET status=excluded.status,reason=excluded.reason,actor=excluded.actor',(iso(d),uid,st,reason,self.u['id']))
                     ctx.update(view='presenca',dia=iso(d))
                 elif path=='/gravar/meta':
                     g=goals_for(c,nxt_start,nxt_end).get((uid,m));v=number(f['value'],m)
@@ -715,7 +718,7 @@ class Portal(original):
                     save_pg_goal(next_scope,m,uid,v,self.u['id'])
                 elif path=='/gravar/limite':
                     if raw(ficha.limits(c,m,w))!=f['old']:raise ValueError('Limite alterado. Atualize a tela.')
-                    c.execute('INSERT OR REPLACE INTO base_limits VALUES(?,?,?)',(m,iso(w),number(f['value'],m)))
+                    c.execute('INSERT INTO base_limits(metric,since,value) VALUES(?,?,?) ON CONFLICT(metric,since) DO UPDATE SET value=excluded.value',(m,iso(w),number(f['value'],m)))
                     save_pg_goal(w,m,0,number(f['value'],m),self.u['id'])
                 elif path=='/gravar/justificativa':
                     code=f['code'];g=goals_for(c,start,end).get((uid,m));s=snap(c,u,m,start,g,live,end);target,minimum,_=performance_limits(c,g,m,w)
@@ -736,7 +739,9 @@ class Portal(original):
         except (KeyError,ValueError) as exc:self.error(str(exc))
 
 app.Handler=Portal
-app.DB=ROOT/'jpm.sqlite3'
+app.DB=LOCAL_DB
+app.init()
+with app.db() as c:operacional.init(c)
 with app.db() as c:
     c.executescript("""
     CREATE TABLE IF NOT EXISTS attendance_jt(day TEXT, uid INTEGER REFERENCES users(id), status TEXT CHECK(status IN ('Presente','Ausente')), reason TEXT NOT NULL,actor INTEGER,PRIMARY KEY(day,uid),CHECK(status!='Ausente' OR length(trim(reason))>0));
@@ -763,8 +768,56 @@ section,.scroll{background:#fff;border:1px solid var(--line);border-radius:12px;
 @media(hover:hover){nav a:hover,tr:not(:first-child):hover td{background:#f6f8fa}.indicators a.on:hover{background:#9f172a;color:white}button:hover{filter:brightness(.94)}}
 @media(max-width:740px){.metrics{grid-template-columns:1fr 1fr}.live{text-align:left}.attendance form{margin:0;width:100%}.filters label,.tools label{flex:1;min-width:130px}th,td{padding:9px}.weekmark{font-size:12px}}
 @media(prefers-reduced-motion:no-preference){button,a,input,select{transition:background-color .14s,border-color .14s,box-shadow .14s}.performance,.attendance{animation:arrive .16s ease-out}@keyframes arrive{from{opacity:.75;transform:translateY(2px)}to{opacity:1;transform:translateY(0)}}}"""
-PORT=int(os.environ.get('JT_CENTRAL_PORT','8765'))
-if not 1024<=PORT<=65535:sys.exit('JT_CENTRAL_PORT deve ficar entre 1024 e 65535.')
+# Os registros operacionais da Central ficam no PostgreSQL da VM via JT API.
+# O SQLite local é usado somente como cache transacional da aplicação no Render.
+REMOTE_TABLES=(
+    ('users','id'),('goals','id'),('results','goal_id'),('result_history','id'),
+    ('justifications','id'),('offending_bases','id'),('base_justifications','id'),
+    ('base_reviews','id'),('reviews','id'),('meetings','id'),('audit','id'),
+    ('sync_log','id'),('clarifications','id'),('base_limits',('metric','since')),
+    ('weekly_actions',('uid','metric','code','reviewed')),('daily_notes','day'),
+    ('sheet_notes',('day','uid')),
+)
+REMOTE_TABLE_PREFIX='jpm_central_app_'
+
+def _vm_table_rows(local_name):
+    remote=REMOTE_TABLE_PREFIX+local_name
+    try:return operacional.request_rows('SELECT * FROM public.'+remote,[],())
+    except ValueError as exc:
+        message=str(exc)
+        if 'HTTP 400' in message or 'HTTP 404' in message:return []
+        raise
+
+def restore_from_vm():
+    if not REMOTE_PERSISTENCE:return
+    with app.db() as c:
+        for local_name,_key in REMOTE_TABLES:
+            rows=_vm_table_rows(local_name)
+            if not rows:continue
+            local_cols=[r['name'] for r in c.execute('PRAGMA table_info('+local_name+')')]
+            cols=[name for name in local_cols if name in rows[0]]
+            if not cols:continue
+            marks=','.join('?' for _ in cols)
+            sql='INSERT OR REPLACE INTO '+local_name+'('+','.join(cols)+') VALUES('+marks+')'
+            for row in rows:c.execute(sql,tuple(row.get(name) for name in cols))
+
+def sync_to_vm(c,changed_tables):
+    if not REMOTE_PERSISTENCE:return
+    table_map={name:key for name,key in REMOTE_TABLES}
+    for local_name in table_map:
+        if local_name not in changed_tables:continue
+        columns=[r['name'] for r in c.execute('PRAGMA table_info('+local_name+')')]
+        rows=[dict(zip(columns,tuple(row))) for row in c.execute('SELECT * FROM '+local_name)]
+        if not rows:continue
+        remote=REMOTE_TABLE_PREFIX+local_name;key=table_map[local_name]
+        for offset in range(0,len(rows),100):pg_import(remote,key,rows[offset:offset+100],True)
+
+if REMOTE_PERSISTENCE:
+    restore_from_vm()
+    persistencia.configure_remote_sync(sync_to_vm)
+
+PORT=int(os.environ.get('PORT',os.environ.get('JT_CENTRAL_PORT','8765')))
+if not 1<=PORT<=65535:sys.exit('PORT deve ficar entre 1 e 65535.')
 sys.argv=[str(Path(__file__)),'--port',str(PORT)]
 try:
     app.main()
