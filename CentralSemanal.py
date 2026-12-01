@@ -1,0 +1,775 @@
+from datetime import date, timedelta
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit, parse_qs
+import hmac
+import json
+import math
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
+import sys
+import threading
+import zipfile
+from collections import OrderedDict
+
+ROOT = Path(__file__).resolve().parent
+ENGINE = ROOT / "ReunioesJT_R6.pyz"
+if not ENGINE.exists():
+    choices = sorted((Path.home() / "Downloads").glob("Reunioes_JT_R6*.zip"),key=lambda p:p.stat().st_mtime,reverse=True)
+    if not choices: sys.exit("Salve o ZIP da R6 em Downloads para instalar o acesso aos dados.")
+    with zipfile.ZipFile(choices[0]) as z: ENGINE.write_bytes(z.read(ENGINE.name))
+if not (ROOT/"jpm.sqlite3").exists(): sys.exit("Execute na pasta do jpm.sqlite3.")
+sys.path.insert(0,str(ENGINE))
+if (ROOT/".env").exists(): os.environ.setdefault("JPM_ENV_FILE",str(ROOT/".env"))
+import app, ficha, operacional, apresentacao
+from indicadores import METRICS, fmt, e, week, today
+from reuniao_diaria import week_goals, number, raw
+
+UNIQUE_PACKAGE_METRICS={'SEM MOV','Retidos'}
+_original_meeting_metric_snapshot=app.meeting_metric_snapshot
+# Add daily distinct-remessa counts without putting shipment IDs into the local cache.
+for _metric in UNIQUE_PACKAGE_METRICS:
+    _sql=operacional.SQL.get(_metric,'')
+    _marker='COUNT(*)::float8 AS d'
+    if _marker in _sql and ' AS unique_remessas' not in _sql:
+        _keys=["to_jsonb(r)->>'remessa'","to_jsonb(r)->>'numero_remessa'","to_jsonb(r)->>'codigo_remessa'","to_jsonb(r)->>'num_remessa'","to_jsonb(r)->>'shipment_id'","to_jsonb(r)->>'waybill'"]
+        _identifier='COALESCE('+','.join("NULLIF("+_key+",'')" for _key in _keys)+')'
+        _claim_keys=[_key.replace("to_jsonb(r)","to_jsonb(a)") for _key in _keys]
+        _claim_identifier='COALESCE('+','.join("NULLIF("+_key+",'')" for _key in _claim_keys)+')'
+        _remessa_array=", COUNT(DISTINCT "+_identifier+") FILTER (WHERE r.aging_valor>3)::float8 AS unique_remessas, 2::int AS remessa_version"
+        _sql=_sql.replace(_marker,_marker+_remessa_array,1)
+        _claim_filter=(" AND NOT EXISTS (SELECT 1 FROM public.jt_arbitragem_ocorrencias a WHERE "+_claim_identifier+"="+_identifier+" AND upper(trim(COALESCE(a.tipo,''))) IN ('AVARIA','EXTRAVIO','PNR'))")
+        _sql=_sql.replace('GROUP BY 1,2,3',_claim_filter+' GROUP BY 1,2,3',1)
+        operacional.SQL[_metric]=_sql
+
+def _date_value(value):
+    return value if isinstance(value,date) else date.fromisoformat(str(value)[:10])
+
+def _snapshot_with_unique_remessas(c,u,metric,period_start,period_end,goal=None,cached=None):
+    result=_original_meeting_metric_snapshot(c,u,metric,period_start,period_end,goal,cached)
+    if metric not in UNIQUE_PACKAGE_METRICS:return result
+    result['unique_remessas']=None
+    for item in result.get('bases',{}).values():item['unique_remessas']=None
+    try:
+        cache_row,rows=cached if cached is not None else operacional.cache(c,metric)
+        if not cache_row or cache_row['error']:return result
+        start=max(_date_value(period_start),_date_value(cache_row['start']))
+        end=min(_date_value(period_end),_date_value(cache_row['end']),today()-timedelta(days=METRICS[metric][2]))
+        if end<start:return result
+        source=goal['source_snapshot'] if goal else (u['source_name'] or u['name'])
+        base_text=goal['bases_snapshot'] if goal else u['bases']
+        codes={b.strip().split(' · ',1)[0]:b.strip() for b in base_text.split(',') if b.strip()}
+        owner=app.norm(source);total_unique=0;by_base={code:0 for code in codes};found_counts=False
+        for row in rows:
+            if not start<=_date_value(row.get('dia',''))<=end:continue
+            if app.norm(str(row.get('sc') or ''))!=owner:continue
+            code=str(row.get('base') or '').strip()
+            if code and code not in codes:continue
+            count=row.get('unique_remessas')
+            if count is None:continue
+            count=max(0,int(float(count)));found_counts=True;total_unique+=count
+            if code in by_base:by_base[code]+=count
+        if found_counts:
+            result['unique_remessas']=total_unique
+            for code,item in result.get('bases',{}).items():item['unique_remessas']=by_base.get(code,0)
+    except (KeyError,TypeError,ValueError):pass
+    return result
+
+app.meeting_metric_snapshot=_snapshot_with_unique_remessas
+
+original = app.Handler
+def iso(d): return d.isoformat()
+WEEKDAY_METRICS={
+    'seg':('Segunda-feira',('SLA','T0')),
+    'ter':('Terça-feira',('SEM MOV','Retidos')),
+    'qua':('Quarta-feira',('1BD','5CD','CSAT')),
+    'qui':('Quinta-feira',('Avaria','Extravio','PNR')),
+    'sex':('Sexta-feira',('C2C','Custo')),
+}
+METRIC_WEEKDAY={metric:day for day,(_,metrics) in WEEKDAY_METRICS.items() for metric in metrics}
+def seal(k,v): return f'<input type="hidden" name="{k}" value="{e(v)}">'
+def options(rows,sel):
+    return ''.join(f'<option value="{e(v)}" {"selected" if str(v)==str(sel) else ""}>{e(label)}</option>' for v,label in rows)
+def link(**q): return '/?'+e(urlencode(q))
+def delta(v,p,m):
+    if v is None:return '<span class="amber" title="Sem resultado no período">—</span>'
+    if p is None:return '<span class="amber" title="Período anterior sem resultado">Sem referência</span>'
+    if p==0:
+        if v==0:return '<span class="amber">0,0%</span>'
+        improved=(METRICS[m][1]=='>=' and v>p) or (METRICS[m][1]=='<=' and v<p)
+        tone='good' if improved else 'bad'
+        return f'<span class="{tone}" title="Período anterior zerado">Novo · {fmt(v,m)} vs 0</span>'
+    d=100*(v-p)/abs(p)
+    good=d>0 if METRICS[m][1]=='>=' else d<0
+    tone='amber' if abs(d)<1e-9 else ('good' if good else 'bad')
+    return f'<span class="{tone}">{d:+.1f}%</span>'.replace('.',',')
+def valid_day(value):
+    day=date.fromisoformat(str(value))
+    if day>today():raise ValueError('A data final não pode estar no futuro.')
+    return day
+def valid_week(s):
+    w=date.fromisoformat(s)
+    if w!=week(w) or w>week(today()):raise ValueError('Escolha uma semana iniciada.')
+    return w
+def period_label(start,end):return f'{start:%d/%m/%Y} a {end:%d/%m/%Y}'
+def period_key(start,end):
+    return iso(start) if start==week(start) and end==start+timedelta(days=6) else iso(start)+'..'+iso(end)
+def scope_date(scope):return str(scope).split('..',1)[0]
+def snap(c,u,m,start,goal,cache,end=None):
+    finish=end or (start+timedelta(days=6))
+    return cached_snapshot(c,u,m,start,finish,goal,cache)
+def month_period(start,m,end=None):
+    if m=='Custo':
+        first=date(start.year,start.month,1)
+        next_month=date(first.year+(first.month==12),1 if first.month==12 else first.month+1,1)
+        return first,next_month-timedelta(days=1)
+    finish=end or (start+timedelta(days=6))
+    finish=min(finish,today()-timedelta(days=METRICS[m][2]))
+    return date(finish.year,finish.month,1),finish
+def period_snap(c,u,m,start,end,cache):
+    return cached_snapshot(c,u,m,start,end,None,cache)
+def cached_snapshot(c,u,m,start,end,goal,cache):
+    items=getattr(REQUEST_SNAPSHOT_CACHE,'items',None)
+    if items is None:items={};REQUEST_SNAPSHOT_CACHE.items=items
+    goal_key=json.dumps(goal,sort_keys=True,ensure_ascii=False,default=str) if goal is not None else ''
+    cache_row=cache[0] if cache else None
+    data_key=tuple(str(cache_row[k] or '') for k in ('start','end','checked_at','error')) if cache_row else ('','','','')
+    key=(str(u['id']),str(u['source_name'] or u['name'] or ''),str(u['bases'] or ''),m,iso(start),iso(end),goal_key,data_key)
+    if key in items:return items[key]
+    now=__import__('time').monotonic()
+    with INDICATOR_SNAPSHOT_LOCK:
+        entry=INDICATOR_SNAPSHOT_CACHE.get(key)
+        if entry and now-entry[0]<INDICATOR_SNAPSHOT_TTL:
+            INDICATOR_SNAPSHOT_CACHE.move_to_end(key)
+            items[key]=entry[1]
+            return entry[1]
+        INDICATOR_SNAPSHOT_CACHE.pop(key,None)
+    result=app.meeting_metric_snapshot(c,u,m,iso(start),iso(end),goal,cached=cache)
+    with INDICATOR_SNAPSHOT_LOCK:
+        INDICATOR_SNAPSHOT_CACHE[key]=(now,result)
+        INDICATOR_SNAPSHOT_CACHE.move_to_end(key)
+        while len(INDICATOR_SNAPSHOT_CACHE)>3000:INDICATOR_SNAPSHOT_CACHE.popitem(last=False)
+    items[key]=result
+    return result
+def total(s,g):
+    if g and g['value'] is not None and (g['complete'] or g['source']=='Informado na reunião' or s['value'] is None):return g['value']
+    return s['value']
+KPI_TARGETS={'SLA':97.0,'T0':70.0,'1BD':85.0,'Shipping Time':15.5,'C2C':100.0}
+KPI_MINIMUMS={'SLA':95.0,'T0':70.0,'1BD':80.0,'Shipping Time':16.5,'C2C':66.7}
+def pg_minimum(c,m,w):
+    global PG_GOAL_ERROR
+    try:
+        rows=pg_read_goals(w)
+        remote=next((r for r in rows if str(r.get('uid'))=='0' and str(r.get('metric'))==m and r.get('target')!=''),None)
+        if remote:
+            PG_GOAL_ERROR='';return float(remote['target'])
+    except (ValueError,OSError,RuntimeError) as ex:PG_GOAL_ERROR=str(ex)
+    local=ficha.limits(c,m,w)
+    if local is not None and not PG_GOAL_ERROR:
+        try:save_pg_goal(w,m,0,local,0)
+        except (ValueError,OSError,RuntimeError) as ex:PG_GOAL_ERROR=str(ex)
+    return local
+
+def performance_limits(c,g,m,w):
+    target=(g['target'] if g and g['target'] is not None else KPI_TARGETS.get(m))
+    minimum=pg_minimum(c,m,w)
+    if minimum is None:minimum=KPI_MINIMUMS.get(m)
+    if target is None and minimum is not None:target=minimum
+    if minimum is None and target is not None:minimum=target
+    source='Meta pactuada para o período' if g and g['target'] is not None else ('KPI regional' if m in KPI_TARGETS else 'Sem meta de referência')
+    return target,minimum,source
+def outside(v,t,m):
+    return v is not None and t is not None and (v<t if METRICS[m][1]=='>=' else v>t)
+def base_is_offender(value,previous,target,m):
+    """SEM MOV/Retidos só exigem justificativa quando o volume aumenta."""
+    if m in UNIQUE_PACKAGE_METRICS:
+        return value is not None and previous is not None and value>previous
+    return outside(value,target,m)
+def base_status_label(value,previous,target,minimum,m):
+    if m in UNIQUE_PACKAGE_METRICS:
+        if value is None:return 'Sem resultado'
+        if previous is None:return 'Sem referência'
+        return 'Aumentou · justificar' if value>previous else 'Manteve ou reduziu'
+    return status_label(value,target,minimum,m)
+def status_code(v,target,minimum,m):
+    if v is None or target is None:return 'flat'
+    if not outside(v,target,m):return 'good'
+    if minimum is not None and not outside(v,minimum,m):return 'amber'
+    return 'bad'
+def value_html(v,m,target,minimum,unique_remessas=None,previous=None):
+    tone=status_code(v,target,minimum,m)
+    if m in UNIQUE_PACKAGE_METRICS:
+        tone=delta_tone(v,previous,m)
+    value=f'<span class="{tone}">{fmt(v,m)}'+(' pacotes' if m in UNIQUE_PACKAGE_METRICS else '')+'</span>'
+    if m in UNIQUE_PACKAGE_METRICS:
+        count=fmt(unique_remessas,m) if unique_remessas is not None else '—'
+        value+='<small class="unique-count">'+count+' remessas únicas</small>'
+    return value
+def delta_tone(v,p,m):
+    if v is None or p is None:return 'amber'
+    if v==p:return 'amber'
+    improved=(v>p) if METRICS[m][1]=='>=' else (v<p)
+    return 'good' if improved else 'bad'
+def status_label(v,target,minimum,m):
+    tone=status_code(v,target,minimum,m)
+    return {'good':'Meta atingida','amber':'Abaixo da meta · dentro do mínimo','bad':('Abaixo do mínimo' if METRICS[m][1]=='>=' else 'Acima do máximo')}.get(tone,'Sem resultado' if v is None else 'Sem meta')
+
+# Justificativas e metas da reunião são persistidas no PostgreSQL da JT API.
+PG_TABLE='jpm_meeting_reasons'
+PG_GOALS='jpm_meeting_goals'
+PG_COLUMNS=('id','week','metric','uid','code','weekly_value','monthly_value','target','minimum','status','sc_reason','manager_reason','sc_actor','manager_actor','updated_at')
+PG_GOAL_COLUMNS=('id','week','metric','uid','target','direction','actor','updated_at')
+PG_ATT_TABLE='jpm_meeting_attendance'
+PG_ATT_COLUMNS=('id','day','uid','status','reason','actor','updated_at')
+PG_ERROR=''
+PG_GOAL_ERROR=''
+PG_REQUEST_CACHE=threading.local()
+INDICATOR_REFRESH_LOCK=threading.Lock()
+INDICATOR_REFRESHING=set()
+INDICATOR_REFRESH_TTL=300
+REQUEST_SNAPSHOT_CACHE=threading.local()
+INDICATOR_SNAPSHOT_LOCK=threading.Lock()
+INDICATOR_SNAPSHOT_CACHE=OrderedDict()
+INDICATOR_SNAPSHOT_TTL=120
+PG_SHARED_CACHE={};PG_SHARED_LOCK=threading.Lock();PG_CACHE_TTL=120
+def shared_get(key):
+    now=__import__('time').monotonic()
+    with PG_SHARED_LOCK:
+        item=PG_SHARED_CACHE.get(key)
+        if item and now-item[0]<PG_CACHE_TTL:return item[1]
+        PG_SHARED_CACHE.pop(key,None)
+    return None
+def shared_set(key,value):
+    with PG_SHARED_LOCK:PG_SHARED_CACHE[key]=(__import__('time').monotonic(),value)
+def shared_drop(key):
+    with PG_SHARED_LOCK:PG_SHARED_CACHE.pop(key,None)
+def reset_pg_request_cache():
+    PG_REQUEST_CACHE.goals={}
+    REQUEST_SNAPSHOT_CACHE.items={}
+def pg_credentials():
+    envfile=Path(os.environ.get('JPM_ENV_FILE',str(ROOT/'.env')))
+    env=operacional.load_env(envfile) if envfile.is_file() else {}
+    key=os.environ.get('JT_API_KEY') or env.get('JT_API_KEY')
+    url=(os.environ.get('JPM_API_URL') or env.get('JPM_API_URL') or 'http://192.168.56.10:8000').strip().rstrip('/')
+    parsed=urllib.parse.urlparse(url)
+    if not key:raise ValueError('JT_API_KEY ausente no .env da pasta JT-Performance.')
+    if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or (parsed.scheme=='http' and parsed.hostname not in ('192.168.56.10','127.0.0.1','localhost')):raise ValueError('JPM_API_URL inválida para acesso autenticado.')
+    return url,key
+def pg_call(endpoint,body):
+    url,key=pg_credentials()
+    req=urllib.request.Request(url+'/'+endpoint,data=json.dumps(body,ensure_ascii=False).encode(),headers={'X-API-Key':key,'Content-Type':'application/json'},method='POST')
+    try:
+        with urllib.request.build_opener(operacional.NoRedirect()).open(req,timeout=45) as response:return json.load(response)
+    except urllib.error.HTTPError as ex:raise ValueError(f'JT API /{endpoint}: HTTP {ex.code}. Confira a tabela e a permissão de importação.') from None
+    except (urllib.error.URLError,OSError,TimeoutError):raise ValueError('JT API indisponível: justificativa não salva no PostgreSQL.') from None
+def pg_import(table,key,records,create=False):
+    return pg_call('import',{'tabela':table,'chave':key,'registros':records,'criar_tabela':create,'adicionar_colunas':create})
+def pg_select_reasons(w,m):
+    key=str(w) if isinstance(w,str) else iso(w)
+    cache_key=('reasons',key,m);cached=shared_get(cache_key)
+    if cached is not None:return cached
+    sql='SELECT '+','.join(PG_COLUMNS)+' FROM public.'+PG_TABLE+' WHERE week=%s AND metric=%s AND id<>%s'
+    db_week=scope_date(key)
+    try:rows=operacional.request_rows(sql,[db_week,m,'__schema__'],('id','uid','code','sc_reason','manager_reason'))
+    except ValueError:
+        # Bootstraps the table once through the API's supported /import endpoint.
+        sample={k:'' for k in PG_COLUMNS};sample.update(id='__schema__',week='',metric='',uid='0',code='',weekly_value='',monthly_value='',target='',minimum='',status='',sc_reason='',manager_reason='',sc_actor='',manager_actor='',updated_at='')
+        pg_import(PG_TABLE,'id',[sample],True)
+        rows=operacional.request_rows(sql,[db_week,m,'__schema__'],('id','uid','code','sc_reason','manager_reason'))
+    rows=[r for r in rows if str(r.get('id','')).startswith(key+'|')]
+    shared_set(cache_key,rows);return rows
+def pg_read_goals(w):
+    cache=getattr(PG_REQUEST_CACHE,'goals',None)
+    key=str(w) if isinstance(w,str) else iso(w)
+    if cache is not None and key in cache:return cache[key]
+    shared=shared_get(('goals',key))
+    if shared is not None:
+        if cache is not None:cache[key]=shared
+        return shared
+    db_week=scope_date(key)
+    sql='SELECT '+','.join(PG_GOAL_COLUMNS)+' FROM public.'+PG_GOALS+' WHERE week=%s AND id<>%s'
+    try:rows=operacional.request_rows(sql,[db_week,'__schema__'],('id','week','metric','uid','target','direction'))
+    except ValueError:
+        sample={k:'' for k in PG_GOAL_COLUMNS};sample.update(id='__schema__',week='',metric='',uid='0',target='',direction='>=',actor='',updated_at='')
+        pg_import(PG_GOALS,'id',[sample],True)
+        rows=operacional.request_rows(sql,[db_week,'__schema__'],('id','week','metric','uid','target','direction'))
+    rows=[r for r in rows if str(r.get('id','')).startswith(key+'|')]
+    if cache is not None:cache[key]=rows
+    shared_set(('goals',key),rows)
+    return rows
+def pg_record_id(w,m,uid,code):return f'{str(w) if isinstance(w,str) else iso(w)}|{m}|{uid}|{code}'
+def read_reasons(c,w,m):
+    global PG_ERROR
+    rows=pg_select_reasons(w,m)
+    remote={}
+    for row in rows:
+        remote[(int(row['uid']),str(row['code']))]=row
+    # Move legacy SQLite notes once; PostgreSQL becomes the source of truth after migration.
+    with app.db() as local:
+        marker=local.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='central_sync' ").fetchone()
+        if not marker:local.execute('CREATE TABLE IF NOT EXISTS central_sync(name TEXT PRIMARY KEY,done INTEGER NOT NULL DEFAULT 0)')
+        migrated=local.execute("SELECT done FROM central_sync WHERE name='reasons_to_postgres'").fetchone()
+        if not migrated or not migrated[0]:
+            legacy=local.execute('SELECT week,metric,uid,code,sc_reason,manager_reason,actor FROM meeting_reasons').fetchall()
+            batch=[]
+            for r in legacy:
+                ident=pg_record_id(date.fromisoformat(r['week']),r['metric'],r['uid'],r['code'])
+                batch.append(dict(zip(PG_COLUMNS,[ident,r['week'],r['metric'],str(r['uid']),r['code'],'','','','','',r['sc_reason'] or '',r['manager_reason'] or '',str(r['actor'] or ''),'',''])))
+            if batch:pg_import(PG_TABLE,'id',batch)
+            local.execute("INSERT INTO central_sync(name,done) VALUES('reasons_to_postgres',1) ON CONFLICT(name) DO UPDATE SET done=1")
+    rows=pg_select_reasons(w,m)
+    remote={(int(r['uid']),str(r['code'])):r for r in rows}
+    PG_ERROR=''
+    return remote
+def goals_for(c,start,end=None):
+    global PG_GOAL_ERROR
+    scope=period_key(start,end) if end is not None else iso(week(start))
+    full_week=end is None or (start==week(start) and end==start+timedelta(days=6))
+    goals={k:dict(v) for k,v in week_goals(c,start).items()} if full_week else {}
+    try:
+        rows=pg_read_goals(scope);PG_GOAL_ERROR=''
+        remote_ids={str(r['id']) for r in rows}
+        missing=[]
+        for (uid,metric),goal in goals.items():
+            ident=f'{scope}|{metric}|{uid}'
+            if ident not in remote_ids:
+                missing.append(dict(zip(PG_GOAL_COLUMNS,[ident,scope_date(scope),metric,str(uid),str(goal['target']),goal.get('direction') or METRICS[metric][1],'0',__import__('datetime').datetime.now().astimezone().isoformat(timespec='seconds')])))
+        if missing:
+            pg_import(PG_GOALS,'id',missing)
+            rows.extend(missing)
+            cache=getattr(PG_REQUEST_CACHE,'goals',None)
+            if cache is not None:cache[scope]=rows
+    except (ValueError,OSError,RuntimeError) as ex:
+        PG_GOAL_ERROR=str(ex);return goals
+    for r in rows:
+        uid=int(r['uid']);metric=str(r['metric'])
+        if uid<=0:continue
+        if r['target']!='':
+            key=(uid,metric)
+            if key in goals:
+                goals[key]['target']=float(r['target'])
+            else:
+                goals[key]={'id':r['id'],'user_id':uid,'metric':metric,'target':float(r['target']),'direction':r['direction'] or METRICS[metric][1],'value':None,'complete':0,'source':'Meta semanal PostgreSQL'}
+    return goals
+def pg_read_attendance(day):
+    sql='SELECT '+','.join(PG_ATT_COLUMNS)+' FROM public.'+PG_ATT_TABLE+' WHERE day=%s AND id<>%s'
+    try:return operacional.request_rows(sql,[iso(day),'__schema__'],('id','day','uid','status','reason'))
+    except ValueError:
+        sample={k:'' for k in PG_ATT_COLUMNS};sample.update(id='__schema__',day='',uid='0',status='',reason='',actor='',updated_at='')
+        pg_import(PG_ATT_TABLE,'id',[sample],True)
+        return operacional.request_rows(sql,[iso(day),'__schema__'],('id','day','uid','status','reason'))
+def read_attendance(c,day):
+    rows=pg_read_attendance(day)
+    with app.db() as local:
+        local.execute('CREATE TABLE IF NOT EXISTS central_sync(name TEXT PRIMARY KEY,done INTEGER NOT NULL DEFAULT 0)')
+        marker=local.execute("SELECT done FROM central_sync WHERE name='attendance_to_postgres'").fetchone()
+        if not marker or not marker[0]:
+            old=local.execute('SELECT day,uid,status,reason,actor FROM attendance_jt').fetchall()
+            if old:
+                batch=[]
+                for r in old:
+                    ident=f'{r["day"]}|{r["uid"]}'
+                    batch.append(dict(zip(PG_ATT_COLUMNS,[ident,r['day'],str(r['uid']),r['status'],r['reason'] or '',str(r['actor'] or ''),__import__('datetime').datetime.now().astimezone().isoformat(timespec='seconds')])))
+                pg_import(PG_ATT_TABLE,'id',batch)
+            local.execute("INSERT INTO central_sync(name,done) VALUES('attendance_to_postgres',1) ON CONFLICT(name) DO UPDATE SET done=1")
+    return {int(r['uid']):r for r in pg_read_attendance(day)}
+def save_pg_attendance(day,uid,status,reason,actor,old_status,old_reason):
+    rows=pg_read_attendance(day);current=next((r for r in rows if int(r['uid'])==uid),None)
+    prior_status=str(current.get('status','') if current else '');prior_reason=str(current.get('reason','') if current else '')
+    if (prior_status,prior_reason)!=(old_status,old_reason):raise ValueError('Presença já alterada no PostgreSQL. Atualize a tela e tente novamente.')
+    ident=f'{iso(day)}|{uid}'
+    rec=dict(zip(PG_ATT_COLUMNS,[ident,iso(day),str(uid),status,reason,str(actor),__import__('datetime').datetime.now().astimezone().isoformat(timespec='seconds')]))
+    try:pg_import(PG_ATT_TABLE,'id',[rec])
+    except ValueError:
+        sample={k:'' for k in PG_ATT_COLUMNS};sample.update(id='__schema__',day='',uid='0',status='',reason='',actor='',updated_at='')
+        pg_import(PG_ATT_TABLE,'id',[sample],True);pg_import(PG_ATT_TABLE,'id',[rec])
+    verify=next((r for r in pg_read_attendance(day) if int(r['uid'])==uid),None)
+    if not verify or str(verify.get('status',''))!=status or str(verify.get('reason',''))!=reason:raise ValueError('PostgreSQL não confirmou a presença. Atualize e tente novamente.')
+
+def save_pg_goal(w,m,uid,target,actor):
+    key=str(w) if isinstance(w,str) else iso(w)
+    rec=dict(zip(PG_GOAL_COLUMNS,[f'{key}|{m}|{uid}',scope_date(key),m,str(uid),str(target),METRICS[m][1],str(actor),__import__('datetime').datetime.now().astimezone().isoformat(timespec='seconds')]))
+    try:pg_import(PG_GOALS,'id',[rec])
+    except ValueError:
+        sample={k:'' for k in PG_GOAL_COLUMNS};sample.update(id='__schema__',week='',metric='',uid='0',target='',direction='>=',actor='',updated_at='')
+        pg_import(PG_GOALS,'id',[sample],True);pg_import(PG_GOALS,'id',[rec])
+    cache=getattr(PG_REQUEST_CACHE,'goals',None)
+    shared_drop(('goals',key))
+    if cache is not None:
+        rows=cache.setdefault(key,[])
+        existing=next((i for i,row in enumerate(rows) if row.get('id')==rec['id']),None)
+        if existing is None:rows.append(rec)
+        else:rows[existing]=rec
+def save_pg_reason(c,w,m,uid,code,reason,admin,actor,weekly,monthly,target,minimum,status,expected):
+    key=str(w) if isinstance(w,str) else iso(w)
+    rows=pg_select_reasons(w,m);current=next((r for r in rows if int(r['uid'])==uid and str(r['code'])==code),None)
+    field='manager_reason' if admin else 'sc_reason';old=str(current.get(field,'') if current else '')
+    if old!=expected:raise ValueError('Justificativa já alterada no PostgreSQL. Atualize a tela e tente novamente.')
+    rec={k:str(current.get(k,'') if current else '') for k in PG_COLUMNS}
+    rec.update(id=pg_record_id(key,m,uid,code),week=scope_date(key),metric=m,uid=str(uid),code=code,weekly_value='' if weekly is None else str(weekly),monthly_value='' if monthly is None else str(monthly),target='' if target is None else str(target),minimum='' if minimum is None else str(minimum),status=status,updated_at=__import__('datetime').datetime.now().astimezone().isoformat(timespec='seconds'))
+    rec[field]=reason;rec['manager_actor' if admin else 'sc_actor']=str(actor)
+    try:pg_import(PG_TABLE,'id',[rec])
+    except ValueError:
+        sample={k:'' for k in PG_COLUMNS};sample.update(id='__schema__',week='',metric='',uid='0',code='',weekly_value='',monthly_value='',target='',minimum='',status='',sc_reason='',manager_reason='',sc_actor='',manager_actor='',updated_at='')
+        pg_import(PG_TABLE,'id',[sample],True);pg_import(PG_TABLE,'id',[rec])
+    shared_drop(('reasons',key,m))
+    verify=next((r for r in pg_select_reasons(key,m) if int(r['uid'])==uid and str(r['code'])==code),None)
+    if not verify or str(verify.get(field,''))!=reason:raise ValueError('PostgreSQL não confirmou a gravação. Atualize e tente novamente.')
+    shared_drop(('reasons',key,m))
+    return old
+def byid(users,uid):
+    return next((u for u in users if str(u['id'])==str(uid)),None)
+
+def leitura(c,m,start,end,compare_start=None):
+    from datetime import datetime
+    row,rows=operacional.cache(c,m)
+    stale_unique=m in UNIQUE_PACKAGE_METRICS and bool(rows) and any(r.get('remessa_version')!=2 for r in rows)
+    query_start=min(start,compare_start or start,date(end.year,end.month,1))
+    query_end=min(end,today()-timedelta(days=METRICS[m][2]))
+    range_available=query_end>=query_start
+    try:
+        cached_start=_date_value(row['start']) if row and row['start'] else None
+        cached_end=_date_value(row['end']) if row and row['end'] else None
+        missing_range=range_available and (not row or cached_start is None or cached_start>query_start or cached_end is None or cached_end<query_end)
+    except (KeyError,TypeError,ValueError):missing_range=True
+    try:age=__import__('time').time()-datetime.fromisoformat(str(row['checked_at'])).timestamp() if row and row['checked_at'] else float('inf')
+    except (ValueError,TypeError):age=float('inf')
+    needs_refresh=range_available and (stale_unique or missing_range or age>=INDICATOR_REFRESH_TTL or not row or bool(row and row['error']))
+    if not range_available:
+        return ((dict(row,error=''),rows) if row else (None,[])),'Período ainda sem data disponível para este indicador'
+    if needs_refresh:
+        start_refresh(m,query_start,query_end)
+    if row and (rows or not row['error']):
+        stamp=str(row['checked_at'] or 'última carga disponível')
+        state=' · atualizando em segundo plano' if needs_refresh else ''
+        return (dict(row,error=''),rows),'PostgreSQL · carga '+stamp+state
+    if needs_refresh:
+        return (None,[]),'Buscando primeira carga em segundo plano'
+    try:
+        rows=operacional.fetch(m,iso(query_start),iso(end))
+        stamp=datetime.now().astimezone().isoformat(timespec='seconds')
+        operacional.init(c)
+        c.execute('INSERT INTO operational_cache(metric,start,end,rows_json,checked_at,error) VALUES(?,?,?,?,?,?) ON CONFLICT(metric) DO UPDATE SET start=excluded.start,end=excluded.end,rows_json=excluded.rows_json,checked_at=excluded.checked_at,error=excluded.error',(m,iso(query_start),iso(end),json.dumps(rows,ensure_ascii=False),stamp,''))
+        return ({'start':iso(query_start),'end':iso(end),'error':'','checked_at':stamp},rows),'PostgreSQL · consulta '+datetime.now().astimezone().strftime('%d/%m %H:%M:%S')
+    except (ValueError,OSError,RuntimeError) as ex:
+        if row and not stale_unique:
+            return (dict(row,error=''),rows),'Consulta indisponível · última carga local: '+str(row['checked_at'])
+        return (None,[]),'PostgreSQL indisponível · sem carga válida. '+str(ex)
+
+def start_refresh(metric,query_start,end):
+    with INDICATOR_REFRESH_LOCK:
+        if metric in INDICATOR_REFRESHING:return
+        INDICATOR_REFRESHING.add(metric)
+    def worker():
+        from datetime import datetime
+        try:
+            rows=operacional.fetch(metric,iso(query_start),iso(end))
+            stamp=datetime.now().astimezone().isoformat(timespec='seconds')
+            with app.db() as connection:
+                operacional.init(connection)
+                connection.execute('INSERT INTO operational_cache(metric,start,end,rows_json,checked_at,error) VALUES(?,?,?,?,?,?) ON CONFLICT(metric) DO UPDATE SET start=excluded.start,end=excluded.end,rows_json=excluded.rows_json,checked_at=excluded.checked_at,error=excluded.error',(metric,iso(query_start),iso(end),json.dumps(rows,ensure_ascii=False),stamp,''))
+        except (ValueError,OSError,RuntimeError):
+            pass
+        finally:
+            with INDICATOR_REFRESH_LOCK:INDICATOR_REFRESHING.discard(metric)
+    threading.Thread(target=worker,name='indicator-refresh-'+metric.replace(' ','-'),daemon=True).start()
+
+REFRESH = r"""document.addEventListener('DOMContentLoaded',()=>{
+  const table=document.querySelector('#bases'), search=document.querySelector('#busca'), filter=document.querySelector('#situacao');
+  const rows=table?[...table.querySelectorAll('tr[data-base]')]:[];
+  const fold=v=>v.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+  function apply(){
+    let visible=0;
+    for(const row of rows){
+      const match=fold(row.dataset.base).includes(fold(search.value))&&(!filter.value||row.dataset.group===filter.value);
+      row.hidden=!match;if(match)visible++;
+    }
+    document.querySelector('#encontradas').textContent=visible+' de '+rows.length+' bases';
+  }
+  if(search){search.addEventListener('input',apply);filter.addEventListener('change',apply);apply()}
+  for(const select of document.querySelectorAll('select[name=status]')){
+    const label=select.form.querySelector('input[name=reason]').closest('label');
+    function toggle(){label.hidden=select.value!=='Ausente';label.querySelector('input').required=!label.hidden}
+    select.addEventListener('change',toggle);toggle();
+  }
+  let editing=false;
+  const dirty=event=>{if(event.target.closest('form'))editing=true};
+  document.addEventListener('input',dirty);document.addEventListener('change',dirty);
+  for(const form of document.querySelectorAll('form[method=post]')){
+    form.addEventListener('submit',()=>{const b=form.querySelector('button[type=submit],button:not([type])');if(b){b.disabled=true;b.textContent='Salvando…'}});
+  }
+  const current=document.querySelector('.indicators .on');if(current)current.parentElement.scrollLeft=Math.max(0,current.offsetLeft-current.parentElement.offsetLeft-55);
+  const live=document.querySelector('.live');if(live?.dataset.refreshing==='1'){const retry='indicator-refresh:'+location.pathname+location.search+':'+live.dataset.checkedAt;if(!sessionStorage.getItem(retry)){sessionStorage.setItem(retry,'1');setTimeout(()=>location.reload(),2500)}}
+  setInterval(()=>{if(document.querySelector('.live')&&!editing&&!document.hidden&&!document.querySelector('details[open]')&&!search?.value&&!filter?.value&&!['INPUT','TEXTAREA','SELECT','BUTTON','A'].includes(document.activeElement.tagName))location.reload()},300000);
+});"""
+class Portal(original):
+    def send_header(self,key,value):
+        if key.lower()=='content-security-policy':
+            import hashlib,base64
+            digest=base64.b64encode(hashlib.sha256(REFRESH.encode()).digest()).decode()
+            value=value.replace("script-src ","script-src 'sha256-"+digest+"' ")
+        return super().send_header(key,value)
+    def do_GET(self):
+        reset_pg_request_cache()
+        route=urlsplit(self.path)
+        if route.path not in ('/','/meeting'):return super().do_GET()
+        self.sid,self.sess,self.u=self.session()
+        if not self.u:return self.login_page()
+        q={k:v[0] for k,v in parse_qs(route.query).items()}
+        try:
+            with app.db() as c:self.page('Central de reuniões',self.workspace(c,q))
+        except (ValueError,KeyError):self.error('Filtro inválido.')
+    def workspace(self,c,q):
+        global PG_ERROR,PG_GOAL_ERROR
+        admin=self.u['role']=='admin'
+        users=ficha.participants(c,self.u)
+        if not users:return '<h1>Central de reuniões</h1><a href="/profiles">Cadastrar S/C</a>'
+        u=byid(users,q.get('uid')) or users[0]
+        uid=u['id']; m=q.get('m','SLA')
+        if m not in METRICS:raise ValueError()
+        view=q.get('view','geral' if admin else 'reuniao')
+        if view not in ('geral','reuniao','presenca'):view='geral' if admin else 'reuniao'
+        weekday=q.get('weekday') or METRIC_WEEKDAY.get(m,'seg')
+        if weekday not in WEEKDAY_METRICS:weekday='seg'
+        if view=='reuniao' and m not in WEEKDAY_METRICS[weekday][1]:m=WEEKDAY_METRICS[weekday][1][0]
+        default_start=week(today())-timedelta(days=7)
+        start=valid_day(q.get('start',iso(default_start)))
+        end=valid_day(q.get('end',iso(start+timedelta(days=6))))
+        if end<start:raise ValueError('A data final precisa ser igual ou posterior à data inicial.')
+        if (end-start).days>365:raise ValueError('Selecione um período de até 366 dias.')
+        if m=='Custo':
+            # Custo é publicado por competência mensal; compara mês selecionado com o anterior.
+            start=date(start.year,start.month,1)
+            next_month=date(start.year+(start.month==12),1 if start.month==12 else start.month+1,1)
+            end=next_month-timedelta(days=1)
+            prev_end=start-timedelta(days=1)
+            prev_start=date(prev_end.year,prev_end.month,1)
+            nxt_start=next_month
+            nxt_next=date(nxt_start.year+(nxt_start.month==12),1 if nxt_start.month==12 else nxt_start.month+1,1)
+            nxt_end=nxt_next-timedelta(days=1)
+        else:
+            duration=end-start+timedelta(days=1)
+            prev_start=start-duration;prev_end=start-timedelta(days=1)
+            nxt_start=end+timedelta(days=1);nxt_end=nxt_start+duration-timedelta(days=1)
+        w=week(start);meeting_week=w+timedelta(days=7);prev=week(prev_start);nxt=week(nxt_start)
+        scope=period_key(start,end);next_scope=period_key(nxt_start,nxt_end)
+        ctx=dict(w=iso(w),start=iso(start),end=iso(end),scope=scope,uid=uid,m=m,view=view,weekday=weekday)
+        nav=[('geral','Visão geral'),('reuniao','Reunião diária'),('presenca','Presença')]
+        out=['<div class="mast"><div><small>Regional Orlean</small><h1>Central de reuniões</h1></div><div class="weekmark">'+e(period_label(start,end))+'</div></div><nav class="primary" aria-label="Navegação principal">'+''.join(f'<a class="{"on" if v==view else ""}" href="{link(**(ctx|{"view":v}))}">{label}</a>' for v,label in nav)+'</nav>']
+        if q.get('ok'):out.append('<p role="status">Registro salvo.</p>')
+        out+=['<form class="filters">'+seal('view',view)+seal('m',m)+seal('weekday',weekday),'<label>Data inicial<input type="date" name="start" value="'+iso(start)+'" required></label>','<label>Data final<input type="date" name="end" value="'+iso(end)+'" required></label>']
+        if view=='reuniao':out+=['<label>S/C<select name="uid">'+options([(x['id'],x['name']) for x in users],uid)+'</select></label>']
+        out+=['<button>Aplicar</button></form><script>'+REFRESH+'</script>']
+        hidden=''.join(seal(k,v) for k,v in ctx.items())
+        if view=='presenca':
+            meeting_days=[meeting_week+timedelta(days=i) for i in range(5)]
+            default_day=min(max(today(),meeting_days[0]),meeting_days[-1])
+            try:chosen=date.fromisoformat(q.get('dia',iso(default_day)))
+            except ValueError:chosen=default_day
+            if chosen not in meeting_days:chosen=default_day
+            names=['Segunda','Terça','Quarta','Quinta','Sexta']
+            out.append(f'<h2>Presença · {period_label(meeting_days[0],meeting_days[-1])}</h2>')
+            out.append('<nav class="weekdays" aria-label="Dias úteis da reunião">'+''.join(f'<a class="{"on" if d==chosen else ""}" href="{link(**ctx,dia=iso(d))}">{names[i]} {d:%d/%m}</a>' for i,d in enumerate(meeting_days))+'</nav>')
+            try:attendance=read_attendance(c,chosen);att_error=''
+            except (ValueError,OSError,RuntimeError) as ex:attendance={};att_error=str(ex)
+            if att_error:out.append('<p class="bad" role="alert">PostgreSQL da presença indisponível: '+e(att_error)+' · registro não confirmado.</p>')
+            for user in users:
+                r=attendance.get(int(user['id']))
+                status,reason=(str(r.get('status','')),str(r.get('reason',''))) if r else ('','')
+                out.append('<section class="attendance"><b>'+e(user['name'])+'</b><small>'+e(status or ('Indisponível' if att_error else 'A registrar'))+'</small>')
+                if admin and not att_error:
+                    fields=hidden+seal('dia',chosen)+seal('person',user['id'])+seal('prior',status)+seal('oldreason',reason)+'<label>Presença<select name="status" required>'+options([('','Selecionar'),('Presente','Presente'),('Ausente','Ausente')],status)+'</select></label><label>Motivo da ausência<input name="reason" value="'+e(reason)+'"></label>'
+                    out.append(self.form('/gravar/presenca',fields,'Salvar presença'))
+                else:out.append('<p>'+e(status or ('Registro não disponível' if att_error else 'Ainda não registrada'))+' '+e(reason)+'</p>')
+                out.append('</section>')
+            return ''.join(out)
+        if view=='geral':
+            out.append('<nav class="indicators all-indicators" aria-label="Todos os indicadores">'+''.join(f'<a class="{"on" if metric==m else ""}" href="{link(**(ctx|{"m":metric,"weekday":METRIC_WEEKDAY.get(metric,weekday)}))}">{e(metric)}</a>' for metric in METRICS)+'</nav>')
+        else:
+            out.append('<nav class="weekdays" aria-label="Dia da reunião">'+''.join(f'<a class="{"on" if day==weekday else ""}" href="{link(**(ctx|{"weekday":day,"m":metrics[0]}))}">{label}</a>' for day,(label,metrics) in WEEKDAY_METRICS.items())+'</nav>')
+            day_metrics=WEEKDAY_METRICS[weekday][1]
+            out.append('<nav class="indicators" aria-label="Indicadores de '+e(WEEKDAY_METRICS[weekday][0])+'">'+''.join(f'<a class="{"on" if metric==m else ""}" href="{link(**(ctx|{"m":metric}))}">{e(metric)}</a>' for metric in day_metrics)+'</nav>')
+        current=goals_for(c,start,end);past=goals_for(c,prev_start,prev_end);planned=goals_for(c,nxt_start,nxt_end)
+        metric_cache,status=leitura(c,m,start,end,prev_start)
+        month_bounds=month_period(start,m,end);month_cache=metric_cache;month_error=''
+        if not metric_cache or not metric_cache[0]:month_error='Sem carga disponível para o período.'
+        refreshing='em segundo plano' in status
+        cache_stamp=str(metric_cache[0]['checked_at'] or '') if metric_cache and metric_cache[0] else ''
+        out.append('<p class="live" role="status" data-refreshing="'+('1' if refreshing else '0')+'" data-checked-at="'+e(cache_stamp)+'">'+e(status)+'</p>')
+        day_heading=f'{e(WEEKDAY_METRICS[weekday][0])} · ' if view=='reuniao' else ''
+        cost_note='<p class="muted">Custo: total contábil por S/C e estimativa tarifária parcial por base são exibidos separados; não some os valores das bases ao total do S/C.</p>' if m=='Custo' else ''
+        out.append(f'<h2>{day_heading}{e(m)} · {period_label(start,end)}</h2><p>Próximo período {period_label(nxt_start,nxt_end)} · Comparação com {period_label(prev_start,prev_end)}</p>{cost_note}')
+        try:replies=read_reasons(c,scope,m)
+        except (ValueError,OSError,RuntimeError) as ex:
+            replies={};PG_ERROR=str(ex)
+        if PG_ERROR or PG_GOAL_ERROR:out.append('<p class="bad" role="alert">PostgreSQL da reunião indisponível: '+e(PG_ERROR or PG_GOAL_ERROR)+' · nenhum salvamento será confirmado sem gravar no banco.</p>')
+        if view=='geral':
+            ranking=[]
+            out.append(f'<div class="scroll"><table><tr><th>S/C</th><th>Acumulado do mês até {month_bounds[1]:%d/%m}</th><th>{period_label(prev_start,prev_end)}</th><th>{period_label(start,end)}</th><th>Variação do período</th><th>Bases fora / justificativas incompletas</th><th>Meta {period_label(nxt_start,nxt_end)}</th></tr>')
+            for x in users:
+                k=(x['id'],m);g=current.get(k);p=past.get(k)
+                s=snap(c,x,m,start,g,metric_cache,end);v=total(s,g);previous_snapshot=snap(c,x,m,prev_start,p,metric_cache,prev_end);before=total(previous_snapshot,p)
+                target,minimum,_=performance_limits(c,g,m,w);prev_target,prev_minimum,_=performance_limits(c,p,m,prev);base=s['bases'];bad=[b for b,t in base.items() if base_is_offender(t['value'],previous_snapshot['bases'].get(b,{}).get('value'),target,m)]
+                counts=f'{len(bad)} / {sum(not (replies.get((x["id"],b)) and replies[(x["id"],b) ]["sc_reason"].strip() and replies[(x["id"],b)]["manager_reason"].strip()) for b in bad)}' if target is not None and any(t['value'] is not None for t in base.values()) else 'Sem referência'
+                goal=planned.get(k)
+                sort_value=(v if METRICS[m][1]=='>=' else -v) if v is not None else 0
+                month_snapshot=period_snap(c,x,m,month_bounds[0],month_bounds[1],month_cache) if month_cache and month_cache[0] else None
+                month_value=month_snapshot.get('value') if month_snapshot else None
+                ranking.append(((v is None,sort_value,x['name']),f'<tr><td><a href="{link(**(ctx|{"uid":x["id"],"view":"reuniao"}))}">{e(x["name"])}</a></td><td>{value_html(month_value,m,target,minimum,month_snapshot.get("unique_remessas") if month_snapshot else None)}</td><td>{value_html(before,m,prev_target,prev_minimum,previous_snapshot.get("unique_remessas"))}</td><td>{value_html(v,m,target,minimum,s.get("unique_remessas"),before)}</td><td>{delta(v,before,m)}</td><td>{counts}</td><td>{fmt(goal["target"] if goal else None,m)}</td></tr>'))
+            out.extend(row for _,row in sorted(ranking))
+            out.append('</table></div>')
+            if not month_cache or not month_cache[0]:out.append('<p class="amber">Acumulado mensal indisponível: '+e(month_error or 'não foi possível consultar o período')+'</p>')
+            return ''.join(out)
+        key=(uid,m);g=current.get(key);p=past.get(key);future=planned.get(key)
+        s=snap(c,u,m,start,g,metric_cache,end);ps=snap(c,u,m,prev_start,p,metric_cache,prev_end)
+        v=total(s,g);before=total(ps,p);target,minimum,source=performance_limits(c,g,m,w);prev_target,prev_minimum,_=performance_limits(c,p,m,prev)
+        month_snapshot=period_snap(c,u,m,month_bounds[0],month_bounds[1],month_cache) if month_cache and month_cache[0] else None
+        month_value=month_snapshot.get('value') if month_snapshot else None
+        month_card=f'<div><small>Acumulado do mês até {month_bounds[1]:%d/%m}</small><b>{value_html(month_value,m,target,minimum,month_snapshot.get("unique_remessas"))}</b></div>' if month_snapshot else ''
+        out.append(f'<section class="performance"><h2>{e(u["name"])}</h2><div class="metrics"><div><small>{period_label(prev_start,prev_end)}</small><b>{value_html(before,m,prev_target,prev_minimum,ps.get("unique_remessas"))}</b></div><div><small>{period_label(start,end)}</small><b>{value_html(v,m,target,minimum,s.get("unique_remessas"),before)}</b></div><div><small>Variação do período</small><b>{delta(v,before,m)}</b></div>{month_card}')
+        t=raw(future['target'] if future else None)
+        if admin and not (future and future['complete']):
+            fields=hidden+seal('old',t)+f'<label>Meta para {period_label(nxt_start,nxt_end)} · {e(METRICS[m][0])}<input type="number" min="0" step="any" name="value" required value="{t}"></label>'
+            out.append(self.form('/gravar/meta',fields,'Salvar meta'))
+        else:out.append(f'<div><small>Meta {period_label(nxt_start,nxt_end)}</small><b>{fmt(future["target"] if future else None,m)}</b></div>')
+        out.append('</div><small>'+e(s['message'])+'</small></section>')
+        if not month_cache or not month_cache[0]:out.append('<p class="amber">Acumulado mensal indisponível: '+e(month_error or 'não foi possível consultar o período')+'</p>')
+        limit_label='Mínimo aceitável' if METRICS[m][1]=='>=' else 'Máximo aceitável'
+        out.append(f'<h2>Bases</h2><p>{e(source)} · Meta {METRICS[m][1]} {fmt(target,m)} · {limit_label} {fmt(minimum,m)}</p>')
+        if admin:
+            official=raw(ficha.limits(c,m,w))
+            out.append('<details><summary>Configurar limite oficial por base</summary>'+self.form('/gravar/limite',hidden+seal('old',official)+f'<label>Vigente desde {period_label(start,end)} · todos os S/C<input type="number" name="value" step="any" min="0" required value="{official}"></label>','Salvar limite')+'</details>')
+        present=[t['value'] for t in s['bases'].values() if t['value'] is not None]
+        badcodes=[code for code,t in s['bases'].items() if base_is_offender(t['value'],ps['bases'].get(code,{}).get('value'),target,m)]
+        pending=sum(not (replies.get((uid,code)) and replies[(uid,code)]['sc_reason'].strip() and replies[(uid,code)]['manager_reason'].strip()) for code in badcodes)
+        if present and target is not None:
+            out.append(f'<div class="tally"><span><b>{len(present)}</b> com resultado</span><span><b class="bad">{len(badcodes)}</b> fora da meta</span><span><b class="amber">{pending}</b> bases sem as 2 justificativas</span></div>')
+        out.append('<div class="tools"><label>Buscar base<input type="search" id="busca" placeholder="Nome ou código"></label><label>Exibir<select id="situacao"><option value="">Todas as bases</option><option value="pendente">Fora · pendentes</option><option value="respondida">Fora · justificadas</option><option value="dentro">Dentro da meta</option><option value="sem">Sem referência</option></select></label><small id="encontradas" aria-live="polite"></small></div>')
+        month_snapshot=period_snap(c,u,m,month_bounds[0],month_bounds[1],month_cache) if month_cache and month_cache[0] else None
+        month_bases=month_snapshot.get('bases',{}) if month_snapshot else {}
+        out.append(f'<div class="scroll"><table id="bases"><tr><th>Base</th><th>Acumulado do mês até {month_bounds[1]:%d/%m}</th><th>{period_label(prev_start,prev_end)}</th><th>{period_label(start,end)}</th><th>Variação do período</th><th>Situação / justificativa</th></tr>')
+        codes=set(s['bases'])|set(ps['bases'])|set(month_bases)
+        def rank(code):
+            x=s['bases'].get(code,{}).get('value')
+            y=ps['bases'].get(code,{}).get('value')
+            return (not base_is_offender(x,y,target,m), (x if METRICS[m][1]=='>=' else -x) if x is not None else float('inf'),code)
+        for code in sorted(codes,key=rank):
+            b=s['bases'].get(code,{});old=ps['bases'].get(code,{});mb=month_bases.get(code,{})
+            base_label=b.get('label') or old.get('label') or mb.get('label') or code
+            monthly_value=mb.get('value');x=b.get('value');y=old.get('value');bad=base_is_offender(x,y,target,m);entry=replies.get((uid,code));sc_reason=entry['sc_reason'].strip() if entry else '';manager_reason=entry['manager_reason'].strip() if entry else '';complete=bool(sc_reason and manager_reason)
+            state=base_status_label(x,y,target,minimum,m)
+            group=('respondida' if complete else 'pendente') if bad else ('sem' if target is None or x is None else 'dentro')
+            out.append(f'<tr id="base-{e(code)}" data-base="{e(str(code)+" "+base_label)}" data-group="{group}"><td>{e(base_label)}</td><td>{value_html(monthly_value,m,target,minimum,mb.get("unique_remessas"))}</td><td>{value_html(y,m,prev_target,prev_minimum,old.get("unique_remessas"))}</td><td>{value_html(x,m,target,minimum,b.get("unique_remessas"),y)}</td><td>{delta(x,y,m)}</td><td><strong class="{status_code(x,target,minimum,m)}">{state}</strong>')
+            if bad:
+                field='manager_reason' if admin else 'sc_reason';value=manager_reason if admin else sc_reason;label='gestor regional' if admin else 'S/C'
+                last_label='Última justificativa do S/C' if admin else 'Sua última justificativa'
+                last_text=e(sc_reason) if sc_reason else '<span class="amber">Ainda não enviada</span>'
+                out.append('<div class="justification-layout"><section class="latest-sc"><strong>'+last_label+'</strong><p>'+last_text+'</p></section><section class="own-justification">')
+                if not PG_ERROR:out.append('<details open><summary>'+('Editar' if value else 'Preencher')+' justificativa do '+label+'</summary>'+self.form('/gravar/justificativa',hidden+seal('code',code)+seal('old',value)+'<label>Justificativa do '+label+'<textarea aria-label="Justificativa do '+label+'" name="reason" required>'+e(value)+'</textarea></label>','Salvar justificativa')+'</details>')
+                out.append('</section></div>')
+            out.append('</td></tr>')
+        if not codes:out.append('<tr><td colspan="6">Sem dados por base disponíveis neste período.</td></tr>')
+        return ''.join(out)+'</table></div>'
+    def do_POST(self):
+        reset_pg_request_cache()
+        path=urlsplit(self.path).path
+        if not path.startswith('/gravar/'):return super().do_POST()
+        self.sid,self.sess,self.u=self.session()
+        if not self.u:return self.error('Faça login novamente.',403)
+        try:
+            size=int(self.headers.get('Content-Length',0))
+            if not 0<size<=65536:raise ValueError('Formulário inválido.')
+            f={k:v[0].strip() for k,v in parse_qs(self.rfile.read(size).decode(),keep_blank_values=True).items()}
+            if not hmac.compare_digest(f.get('csrf',''),self.sess['csrf']):return self.error('Sessão inválida.',403)
+            admin=self.u['role']=='admin';w=valid_week(f['w']);m=f['m']
+            start=valid_day(f.get('start',iso(w)));end=valid_day(f.get('end',iso(start+timedelta(days=6))))
+            if end<start:raise ValueError('A data final precisa ser igual ou posterior à data inicial.')
+            scope=period_key(start,end);nxt_start=end+timedelta(days=1);nxt_end=nxt_start+(end-start);next_scope=period_key(nxt_start,nxt_end)
+            if m not in METRICS:raise ValueError('Indicador inválido.')
+            live=None
+            if path=='/gravar/justificativa':
+                with app.db() as c:
+                    if byid(ficha.participants(c,self.u),int(f['uid'])) is None:return self.error('Acesso restrito.',403)
+                    live,_=leitura(c,m,start,end,start-timedelta(days=7))
+            with app.db() as c:
+                c.execute('BEGIN IMMEDIATE')
+                uid=int(f['person'] if path=='/gravar/presenca' else f['uid'])
+                u=byid(ficha.participants(c,self.u),uid)
+                if not u or (path!='/gravar/justificativa' and not admin):return self.error('Acesso restrito.',403)
+                ctx=dict(w=iso(w),start=iso(start),end=iso(end),scope=scope,uid=uid,m=m,view='reuniao',weekday=METRIC_WEEKDAY.get(m,'seg'))
+                if path=='/gravar/presenca':
+                    d=date.fromisoformat(f['dia']);st=f['status'];reason=f['reason'] if st=='Ausente' else ''
+                    meeting_days={w+timedelta(days=7+i) for i in range(5)}
+                    if d not in meeting_days or st not in ('Presente','Ausente') or (st=='Ausente' and not reason):raise ValueError('Informe o motivo da ausência e selecione uma segunda a sexta da semana da reunião.')
+                    r=c.execute('SELECT status,reason FROM attendance_jt WHERE day=? AND uid=?',(iso(d),uid)).fetchone()
+                    if (tuple(r) if r else ('',''))!=(f['prior'],f['oldreason']):raise ValueError('Presença já alterada. Atualize a tela.')
+                    save_pg_attendance(d,uid,st,reason,self.u['id'],f['prior'],f['oldreason'])
+                    c.execute('INSERT OR REPLACE INTO attendance_jt VALUES(?,?,?,?,?)',(iso(d),uid,st,reason,self.u['id']))
+                    ctx.update(view='presenca',dia=iso(d))
+                elif path=='/gravar/meta':
+                    g=goals_for(c,nxt_start,nxt_end).get((uid,m));v=number(f['value'],m)
+                    if raw(g['target'] if g else None)!=f['old'] or (g and g['complete']):raise ValueError('Meta alterada ou encerrada. Atualize a tela.')
+                    if g and g['target']!=v and isinstance(g.get('id'),int):c.execute("UPDATE goals SET target=?,direction=?,target_mode='absolute',baseline=NULL,baseline_week=NULL,target_change=NULL WHERE id=?",(v,METRICS[m][1],g['id']))
+                    if not g and nxt_start==week(nxt_start) and nxt_end==nxt_start+timedelta(days=6):app.add_goal(c,uid,m,v,iso(nxt_start),iso(nxt_end),None,'Pactuada na reunião',self.u['id'])
+                    save_pg_goal(next_scope,m,uid,v,self.u['id'])
+                elif path=='/gravar/limite':
+                    if raw(ficha.limits(c,m,w))!=f['old']:raise ValueError('Limite alterado. Atualize a tela.')
+                    c.execute('INSERT OR REPLACE INTO base_limits VALUES(?,?,?)',(m,iso(w),number(f['value'],m)))
+                    save_pg_goal(w,m,0,number(f['value'],m),self.u['id'])
+                elif path=='/gravar/justificativa':
+                    code=f['code'];g=goals_for(c,start,end).get((uid,m));s=snap(c,u,m,start,g,live,end);target,minimum,_=performance_limits(c,g,m,w)
+                    past_start=start-timedelta(days=7);past_end=end-timedelta(days=7);past_goal=goals_for(c,past_start,past_end).get((uid,m));past_snapshot=snap(c,u,m,past_start,past_goal,live,past_end)
+                    if not base_is_offender(s['bases'].get(code,{}).get('value'),past_snapshot['bases'].get(code,{}).get('value'),target,m):raise ValueError('Esta base não é ofensora na regra do indicador. SEM MOV e Retidos só exigem justificativa quando o volume aumenta em relação ao período anterior.')
+                    reason=f['reason'];field='manager_reason' if admin else 'sc_reason'
+                    if not reason:raise ValueError('A justificativa do seu perfil é obrigatória.')
+                    if not reason:raise ValueError('A justificativa do seu perfil é obrigatória.')
+                    monthly=period_snap(c,u,m,*month_period(start,m,end),live).get('value') if live else None
+                    value=s['bases'].get(code,{}).get('value')
+                    reason_status=base_status_label(value,past_snapshot['bases'].get(code,{}).get('value'),target,minimum,m)
+                    save_pg_reason(c,scope,m,uid,code,reason,admin,self.u['id'],value,monthly,target,minimum,reason_status,f['old'])
+                    c.execute('INSERT OR IGNORE INTO meeting_reasons(week,metric,uid,code,reason,actor,sc_reason,manager_reason) VALUES(?,?,?,?,?,?,?,?)',(scope,m,uid,code,'',self.u['id'],'',''))
+                    c.execute(f'UPDATE meeting_reasons SET {field}=?,actor=? WHERE week=? AND metric=? AND uid=? AND code=?',(reason,self.u['id'],scope,m,uid,code))
+                else:raise ValueError('Ação inválida.')
+                app.audit(c,self.u['id'],path,f'{w} / {uid} / {m}')
+            self.redirect('/?'+urlencode(ctx|dict(ok=1))+('#base-'+__import__('urllib.parse',fromlist=['quote']).quote(f['code'],safe='') if path=='/gravar/justificativa' else ''))
+        except (KeyError,ValueError) as exc:self.error(str(exc))
+
+app.Handler=Portal
+app.DB=ROOT/'jpm.sqlite3'
+with app.db() as c:
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS attendance_jt(day TEXT, uid INTEGER REFERENCES users(id), status TEXT CHECK(status IN ('Presente','Ausente')), reason TEXT NOT NULL,actor INTEGER,PRIMARY KEY(day,uid),CHECK(status!='Ausente' OR length(trim(reason))>0));
+    CREATE TABLE IF NOT EXISTS meeting_reasons(week TEXT,metric TEXT,uid INTEGER REFERENCES users(id),code TEXT,reason TEXT NOT NULL DEFAULT '',actor INTEGER,sc_reason TEXT NOT NULL DEFAULT '',manager_reason TEXT NOT NULL DEFAULT '',PRIMARY KEY(week,metric,uid,code));
+    """)
+    cols={r['name'] for r in c.execute('PRAGMA table_info(meeting_reasons)')}
+    if 'sc_reason' not in cols:c.execute("ALTER TABLE meeting_reasons ADD COLUMN sc_reason TEXT NOT NULL DEFAULT ''")
+    if 'manager_reason' not in cols:c.execute("ALTER TABLE meeting_reasons ADD COLUMN manager_reason TEXT NOT NULL DEFAULT ''")
+    if 'reason' in cols:
+        c.execute("UPDATE meeting_reasons SET manager_reason=reason WHERE manager_reason='' AND actor IN (SELECT id FROM users WHERE role='admin')")
+        c.execute("UPDATE meeting_reasons SET sc_reason=reason WHERE sc_reason='' AND manager_reason='' AND reason!=''")
+apresentacao.SHELL=apresentacao.Template(apresentacao.SHELL.template.replace("Reuniões JT · R6","Central de reuniões · Regional"))
+apresentacao.STYLES['reuniao'] = """:root{--ink:#202831;--line:#dde2e7;--muted:#536375;--red:#c3192e;--green:#14724c}
+*{box-sizing:border-box}body{background:#f5f6f8;color:var(--ink);font:15px/1.5 "Segoe UI",Arial,sans-serif}
+header{position:static;background:#fff;border:0;border-bottom:1px solid var(--line);padding:12px max(18px,calc((100vw - 1340px)/2));display:flex;align-items:center;gap:12px}
+header a{color:var(--ink);font-weight:650;text-decoration:none}header em{font-style:italic;color:var(--red)}header form{margin-left:auto}header button{background:white;color:var(--muted);border:1px solid var(--line)}
+main{max-width:1380px;margin:0 auto;padding:26px clamp(16px,3vw,38px) 60px}.mast,.tools,.tally,.filters,nav,.attendance form{display:flex;align-items:center;gap:14px}.mast{justify-content:space-between}.mast small{font-size:12px;color:var(--muted)}h1{font-size:clamp(28px,3.3vw,42px);line-height:1.15;letter-spacing:-.045em;margin:2px 0 10px}h2{font-size:22px;line-height:1.3;margin:18px 0 4px;letter-spacing:-.027em}.weekmark{font-size:14px;font-weight:700;color:var(--muted);font-variant-numeric:tabular-nums}p{color:var(--muted);margin:6px 0 12px}
+nav{gap:4px;overflow-x:auto;padding:4px 0;white-space:nowrap;margin:12px 0}nav a{display:block;color:#434e5b;text-decoration:none;padding:8px 13px;border-radius:7px;font-weight:600}nav a.on{color:#9e1428;background:#fff}.primary{border-bottom:1px solid var(--line);padding-bottom:0}.primary a{border-radius:0;border-bottom:3px solid transparent}.primary a.on{background:transparent;border-bottom-color:var(--red)}
+.weekdays{gap:7px;margin:16px 0 8px}.weekdays a{background:#fff;border:1px solid var(--line);border-radius:8px}.weekdays a.on{background:#202831;border-color:#202831;color:#fff}.indicators{background:#fff;border:1px solid var(--line);border-radius:10px;padding:5px;scrollbar-width:thin;margin-top:0}.indicators a.on{background:#9f172a;color:white}
+.filters,.tools{flex-wrap:wrap;align-items:end;margin:15px 0}.filters label,.tools label{min-width:155px}.live{font-size:12px;color:var(--muted);text-align:right}
+section,.scroll{background:#fff;border:1px solid var(--line);border-radius:12px;margin:15px 0}.performance{padding:20px}.performance h2{font-size:17px;margin:0 0 12px}.metrics{display:grid;grid-template-columns:repeat(3,minmax(105px,1fr)) minmax(155px,1.3fr);align-items:center;gap:14px}.metrics>div,.metrics>form{border-left:2px solid var(--line);padding-left:13px}.metrics>div:nth-child(2){border-color:var(--red)}.metrics b,.tally b{display:block;font-size:clamp(21px,2.4vw,33px);font-variant-numeric:tabular-nums}.metrics form button{margin-top:6px}.good{color:#16834b;font-weight:750}.bad{color:#cf2337;font-weight:750}.amber{color:#c27b00;font-weight:750}.flat,small{color:var(--muted)}.unique-count{display:block;font-size:11px;font-weight:550;line-height:1.25;white-space:nowrap}
+.justification-layout{display:grid;grid-template-columns:minmax(150px,.9fr) minmax(230px,1.1fr);gap:10px;align-items:start;margin-top:8px}.latest-sc,.own-justification{background:#f8f9fb;border:1px solid var(--line);border-radius:8px;padding:10px;min-width:0}.latest-sc strong{font-size:13px;color:#465261}.latest-sc p{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink);margin:6px 0 0}.own-justification details{padding:0}.own-justification summary{margin-bottom:6px}.own-justification form{margin:0}@media(max-width:740px){.justification-layout{grid-template-columns:1fr}}small,label{display:block;font-size:13px}label{font-weight:600}input,textarea,select{font:inherit;color:var(--ink);background:white;max-width:100%;border:1px solid #bcc7d1;border-radius:6px;padding:8px 10px;width:100%;margin:3px 0 0}textarea{min-height:65px;resize:vertical}button,.btn{background:var(--red);color:white;border:0;border-radius:7px;font:inherit;font-weight:650;padding:9px 14px;cursor:pointer}button:disabled{opacity:.65}.tally{background:white;border:1px solid var(--line);border-radius:10px;padding:12px 16px;gap:clamp(16px,5vw,56px);flex-wrap:wrap}.tally span{font-size:13px;color:var(--muted)}.tally b{line-height:1.2}
+.scroll{overflow:auto;max-height:68vh}table{width:100%;border-collapse:separate;border-spacing:0;font-variant-numeric:tabular-nums}th,td{padding:11px 14px;text-align:left;border-bottom:1px solid #edf0f3}th{position:sticky;top:0;background:#f7f8fa;color:#465261;font-size:12px;z-index:1}td:first-child{font-weight:600}td a,a,summary{color:#94192b}td strong{font-size:13px}td details{max-width:400px}td details button{margin-top:6px}details{padding:8px 0}summary{cursor:pointer;font-weight:600}tr[data-group=pendente] td:first-child{border-left:3px solid var(--red)}tr:target{outline:2px solid #b5c0cc;outline-offset:-2px}.attendance{padding:14px 18px;display:flex;align-items:center;flex-wrap:wrap;gap:12px}.attendance form{margin-left:auto;align-items:end;flex-wrap:wrap}.attendance form label{min-width:120px}a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid #216da0;outline-offset:2px}[hidden]{display:none!important}.login{max-width:420px;margin:8vh auto;padding:22px}.login label{margin-top:12px}.login button{margin-top:14px}
+@media(hover:hover){nav a:hover,tr:not(:first-child):hover td{background:#f6f8fa}.indicators a.on:hover{background:#9f172a;color:white}button:hover{filter:brightness(.94)}}
+@media(max-width:740px){.metrics{grid-template-columns:1fr 1fr}.live{text-align:left}.attendance form{margin:0;width:100%}.filters label,.tools label{flex:1;min-width:130px}th,td{padding:9px}.weekmark{font-size:12px}}
+@media(prefers-reduced-motion:no-preference){button,a,input,select{transition:background-color .14s,border-color .14s,box-shadow .14s}.performance,.attendance{animation:arrive .16s ease-out}@keyframes arrive{from{opacity:.75;transform:translateY(2px)}to{opacity:1;transform:translateY(0)}}}"""
+PORT=int(os.environ.get('JT_CENTRAL_PORT','8765'))
+if not 1024<=PORT<=65535:sys.exit('JT_CENTRAL_PORT deve ficar entre 1024 e 65535.')
+sys.argv=[str(Path(__file__)),'--port',str(PORT)]
+try:
+    app.main()
+except OSError as exc:
+    if getattr(exc,'winerror',None)==10048 or getattr(exc,'errno',None) in (98,10048):
+        sys.exit(f'A porta local {PORT} já está em uso. Encerre a outra Central com Ctrl+C e tente novamente.')
+    raise
+

@@ -1,0 +1,16 @@
+CORREÇÃO DA CENTRAL DE REUNIÕES
+
+O erro do navegador vinha do uso de .get() num sqlite3.Row no cache da tela. A correção usa acesso por chave do SQLite.
+
+Para aplicar sem perder os dados existentes:
+1. Feche o servidor da Central com Ctrl+C.
+2. Extraia Central_Reunioes_Corrigida.zip dentro da pasta JT-Performance, substituindo os arquivos de código.
+3. NÃO substitua o arquivo jpm.sqlite3 nem o .env da sua pasta atual.
+4. No PowerShell:
+   Set-Location "$HOME\Documents\Dashboard\JT-Performance"
+   python -m py_compile .\CentralSemanal.py
+   if ($LASTEXITCODE -ne 0) { throw "A compilação falhou." }
+   python .\CentralSemanal.py
+5. Deixe a janela aberta e entre em http://127.0.0.1:8765/meeting.
+
+O pacote contém somente os dois arquivos da Central, o motor R6 e este guia. Não contém banco, planilha de colaboradores nem segredos.
