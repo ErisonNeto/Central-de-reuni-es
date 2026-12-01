@@ -4,10 +4,10 @@ Plataforma da regional para acompanhar os indicadores e conduzir as reuniões di
 
 ## Persistência e dados
 
-- Indicadores, metas semanais, justificativas e presença usam a JT API para consultar e gravar no PostgreSQL da VM.
-- Usuários, perfis, auditoria e demais registros da Central são sincronizados para tabelas `jpm_central_app_*` no mesmo PostgreSQL.
-- O SQLite no serviço web é apenas um cache transacional local. O serviço restaura o estado pelo PostgreSQL ao iniciar e confirma as gravações remotas antes de concluir uma alteração.
-- A chave `JT_API_KEY` é configurada somente como variável secreta no Render; ela não pertence ao repositório.
+- O serviço usa o PostgreSQL gerenciado pelo Render para persistir contas, metas, resultados, justificativas, presença, auditoria e cache de indicadores.
+- `DATABASE_URL` deve apontar para a URL interna da base vinculada ao serviço. O SQLite em `/tmp/jpm.sqlite3` é um cache local recriado no deploy; os dados voltam do PostgreSQL na inicialização e as alterações são sincronizadas antes do commit local.
+- A JT API continua sendo a origem dos indicadores operacionais ao vivo. Configure `JT_API_URL` e `JT_API_KEY` como segredos no Render; não coloque a chave no repositório.
+- A base `jt-central-reunioes-test` é temporária e expira em 31/12/2026. Exporte ou migre os dados antes dessa data.
 
 ## Execução local
 
@@ -23,4 +23,4 @@ Comando de build: `pip install -r requirements.txt`
 
 Comando de início: `python CentralSemanal.py`
 
-Variáveis necessárias: `JPM_REMOTE_PERSISTENCE=1`, `JPM_DB_PATH=/tmp/jpm.sqlite3`, `JT_API_URL`, `JT_API_KEY`, `INITIAL_ADMIN_NAME` e `INITIAL_ADMIN_PASSWORD`.
+Variáveis necessárias: `JPM_RENDER_PERSISTENCE=1`, `DATABASE_URL` (URL interna do PostgreSQL), `JPM_DB_PATH=/tmp/jpm.sqlite3`, `JT_API_URL`, `JT_API_KEY`, `INITIAL_ADMIN_NAME` e `INITIAL_ADMIN_PASSWORD`.

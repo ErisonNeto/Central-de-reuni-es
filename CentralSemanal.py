@@ -20,8 +20,9 @@ if not ENGINE.exists():
     if not choices: sys.exit("Salve o ZIP da R6 em Downloads para instalar o acesso aos dados.")
     with zipfile.ZipFile(choices[0]) as z: ENGINE.write_bytes(z.read(ENGINE.name))
 REMOTE_PERSISTENCE=os.environ.get('JPM_REMOTE_PERSISTENCE')=='1'
+RENDER_PERSISTENCE=os.environ.get('JPM_RENDER_PERSISTENCE')=='1' or bool(os.environ.get('DATABASE_URL') or os.environ.get('RENDER_DATABASE_URL'))
 LOCAL_DB=Path(os.environ.get('JPM_DB_PATH',str(ROOT/'jpm.sqlite3')))
-if not REMOTE_PERSISTENCE and not LOCAL_DB.exists(): sys.exit("Execute na pasta do jpm.sqlite3 ou configure a persistência PostgreSQL da JT API.")
+if not (REMOTE_PERSISTENCE or RENDER_PERSISTENCE) and not LOCAL_DB.exists(): sys.exit("Execute na pasta que contém jpm.sqlite3 ou configure a persistência PostgreSQL.")
 sys.path.insert(0,str(ENGINE))
 if (ROOT/".env").exists(): os.environ.setdefault("JPM_ENV_FILE",str(ROOT/".env"))
 import app, ficha, operacional, apresentacao
@@ -162,6 +163,7 @@ KPI_TARGETS={'SLA':97.0,'T0':70.0,'1BD':85.0,'Shipping Time':15.5,'C2C':100.0}
 KPI_MINIMUMS={'SLA':95.0,'T0':70.0,'1BD':80.0,'Shipping Time':16.5,'C2C':66.7}
 def pg_minimum(c,m,w):
     global PG_GOAL_ERROR
+    if RENDER_PERSISTENCE:return ficha.limits(c,m,w)
     try:
         rows=pg_read_goals(w)
         remote=next((r for r in rows if str(r.get('uid'))=='0' and str(r.get('metric'))==m and r.get('target')!=''),None)
@@ -272,6 +274,11 @@ def pg_select_reasons(w,m):
     key=str(w) if isinstance(w,str) else iso(w)
     cache_key=('reasons',key,m);cached=shared_get(cache_key)
     if cached is not None:return cached
+    if RENDER_PERSISTENCE:
+        with app.db() as c:rows=[dict(r) for r in c.execute('SELECT week,metric,uid,code,sc_reason,manager_reason,actor FROM meeting_reasons WHERE week=? AND metric=?',(key,m)).fetchall()]
+        for row in rows:row['id']=pg_record_id(key,m,row['uid'],row['code'])
+        shared_set(cache_key,rows)
+        return rows
     sql='SELECT '+','.join(PG_COLUMNS)+' FROM public.'+PG_TABLE+' WHERE week=%s AND metric=%s AND id<>%s'
     db_week=scope_date(key)
     try:rows=operacional.request_rows(sql,[db_week,m,'__schema__'],('id','uid','code','sc_reason','manager_reason'))
@@ -305,6 +312,9 @@ def pg_record_id(w,m,uid,code):return f'{str(w) if isinstance(w,str) else iso(w)
 def read_reasons(c,w,m):
     global PG_ERROR
     rows=pg_select_reasons(w,m)
+    if RENDER_PERSISTENCE:
+        PG_ERROR=''
+        return {(int(row['uid']),str(row['code'])):row for row in rows}
     remote={}
     for row in rows:
         remote[(int(row['uid']),str(row['code']))]=row
@@ -330,6 +340,9 @@ def goals_for(c,start,end=None):
     scope=period_key(start,end) if end is not None else iso(week(start))
     full_week=end is None or (start==week(start) and end==start+timedelta(days=6))
     goals={k:dict(v) for k,v in week_goals(c,start).items()} if full_week else {}
+    if RENDER_PERSISTENCE:
+        PG_GOAL_ERROR=''
+        return goals
     try:
         rows=pg_read_goals(scope);PG_GOAL_ERROR=''
         remote_ids={str(r['id']) for r in rows}
@@ -356,6 +369,8 @@ def goals_for(c,start,end=None):
                 goals[key]={'id':r['id'],'user_id':uid,'metric':metric,'target':float(r['target']),'direction':r['direction'] or METRICS[metric][1],'value':None,'complete':0,'source':'Meta semanal PostgreSQL'}
     return goals
 def pg_read_attendance(day):
+    if RENDER_PERSISTENCE:
+        with app.db() as c:return [dict(r) for r in c.execute('SELECT day,uid,status,reason,actor FROM attendance_jt WHERE day=?',(iso(day),)).fetchall()]
     sql='SELECT '+','.join(PG_ATT_COLUMNS)+' FROM public.'+PG_ATT_TABLE+' WHERE day=%s AND id<>%s'
     try:return operacional.request_rows(sql,[iso(day),'__schema__'],('id','day','uid','status','reason'))
     except ValueError:
@@ -363,6 +378,8 @@ def pg_read_attendance(day):
         pg_import(PG_ATT_TABLE,'id',[sample],True)
         return operacional.request_rows(sql,[iso(day),'__schema__'],('id','day','uid','status','reason'))
 def read_attendance(c,day):
+    if RENDER_PERSISTENCE:
+        return {int(r['uid']):r for r in pg_read_attendance(day)}
     rows=pg_read_attendance(day)
     with app.db() as local:
         local.execute('CREATE TABLE IF NOT EXISTS central_sync(name TEXT PRIMARY KEY,done INTEGER NOT NULL DEFAULT 0)')
@@ -378,6 +395,12 @@ def read_attendance(c,day):
             local.execute("INSERT INTO central_sync(name,done) VALUES('attendance_to_postgres',1) ON CONFLICT(name) DO UPDATE SET done=1")
     return {int(r['uid']):r for r in pg_read_attendance(day)}
 def save_pg_attendance(day,uid,status,reason,actor,old_status,old_reason):
+    if RENDER_PERSISTENCE:
+        current=next((r for r in pg_read_attendance(day) if int(r['uid'])==uid),None)
+        prior_status=str(current.get('status','') if current else '')
+        prior_reason=str(current.get('reason','') if current else '')
+        if (prior_status,prior_reason)!=(old_status,old_reason):raise ValueError('Presença já alterada no PostgreSQL. Atualize a tela e tente novamente.')
+        return
     rows=pg_read_attendance(day);current=next((r for r in rows if int(r['uid'])==uid),None)
     prior_status=str(current.get('status','') if current else '');prior_reason=str(current.get('reason','') if current else '')
     if (prior_status,prior_reason)!=(old_status,old_reason):raise ValueError('Presença já alterada no PostgreSQL. Atualize a tela e tente novamente.')
@@ -406,6 +429,11 @@ def save_pg_goal(w,m,uid,target,actor):
         else:rows[existing]=rec
 def save_pg_reason(c,w,m,uid,code,reason,admin,actor,weekly,monthly,target,minimum,status,expected):
     key=str(w) if isinstance(w,str) else iso(w)
+    if RENDER_PERSISTENCE:
+        rows=pg_select_reasons(key,m);current=next((r for r in rows if int(r['uid'])==uid and str(r['code'])==code),None)
+        field='manager_reason' if admin else 'sc_reason';old=str(current.get(field,'') if current else '')
+        if old!=expected:raise ValueError('Justificativa já alterada no PostgreSQL. Atualize a tela e tente novamente.')
+        return old
     rows=pg_select_reasons(w,m);current=next((r for r in rows if int(r['uid'])==uid and str(r['code'])==code),None)
     field='manager_reason' if admin else 'sc_reason';old=str(current.get(field,'') if current else '')
     if old!=expected:raise ValueError('Justificativa já alterada no PostgreSQL. Atualize a tela e tente novamente.')
@@ -715,11 +743,11 @@ class Portal(original):
                     if raw(g['target'] if g else None)!=f['old'] or (g and g['complete']):raise ValueError('Meta alterada ou encerrada. Atualize a tela.')
                     if g and g['target']!=v and isinstance(g.get('id'),int):c.execute("UPDATE goals SET target=?,direction=?,target_mode='absolute',baseline=NULL,baseline_week=NULL,target_change=NULL WHERE id=?",(v,METRICS[m][1],g['id']))
                     if not g and nxt_start==week(nxt_start) and nxt_end==nxt_start+timedelta(days=6):app.add_goal(c,uid,m,v,iso(nxt_start),iso(nxt_end),None,'Pactuada na reunião',self.u['id'])
-                    save_pg_goal(next_scope,m,uid,v,self.u['id'])
+                    if not RENDER_PERSISTENCE:save_pg_goal(next_scope,m,uid,v,self.u['id'])
                 elif path=='/gravar/limite':
                     if raw(ficha.limits(c,m,w))!=f['old']:raise ValueError('Limite alterado. Atualize a tela.')
                     c.execute('INSERT INTO base_limits(metric,since,value) VALUES(?,?,?) ON CONFLICT(metric,since) DO UPDATE SET value=excluded.value',(m,iso(w),number(f['value'],m)))
-                    save_pg_goal(w,m,0,number(f['value'],m),self.u['id'])
+                    if not RENDER_PERSISTENCE:save_pg_goal(w,m,0,number(f['value'],m),self.u['id'])
                 elif path=='/gravar/justificativa':
                     code=f['code'];g=goals_for(c,start,end).get((uid,m));s=snap(c,u,m,start,g,live,end);target,minimum,_=performance_limits(c,g,m,w)
                     past_start=start-timedelta(days=7);past_end=end-timedelta(days=7);past_goal=goals_for(c,past_start,past_end).get((uid,m));past_snapshot=snap(c,u,m,past_start,past_goal,live,past_end)
@@ -812,7 +840,11 @@ def sync_to_vm(c,changed_tables):
         remote=REMOTE_TABLE_PREFIX+local_name;key=table_map[local_name]
         for offset in range(0,len(rows),100):pg_import(remote,key,rows[offset:offset+100],True)
 
-if REMOTE_PERSISTENCE:
+if RENDER_PERSISTENCE:
+    import render_persistence
+    persistencia.configure_remote_sync(render_persistence.sync)
+    persistencia.configure_remote_restore(render_persistence.restore)
+elif REMOTE_PERSISTENCE:
     restore_from_vm()
     persistencia.configure_remote_sync(sync_to_vm)
 
