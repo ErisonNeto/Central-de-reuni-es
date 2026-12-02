@@ -31,6 +31,13 @@ import persistencia
 from indicadores import METRICS, fmt, e, week, today
 from reuniao_diaria import week_goals, number, raw
 
+operacional.SQL['CSAT'] = f'''SELECT r.data_avaliacao::text AS dia,r.semana_id::text AS semana_id,
+    r.sc AS sc,{operacional.code('r')} AS base,SUM(r.avaliacao)::float8 AS n,COUNT(*)::float8 AS d
+    FROM public.jt_csat_registros r
+    WHERE r.data_avaliacao BETWEEN %s AND %s AND upper(trim(r.rm))=%s
+      AND COALESCE(r.sc,'') !~* 'darley[[:space:]]+wallace'
+    GROUP BY 1,2,3,4'''
+
 UNIQUE_PACKAGE_METRICS={'SEM MOV','Retidos'}
 _original_meeting_metric_snapshot=app.meeting_metric_snapshot
 _UNIQUE_ID_KEYS=("remessa","numero_remessa","codigo_remessa","num_remessa","shipment_id","waybill")
@@ -106,7 +113,10 @@ def _date_value(value):
     return value if isinstance(value,date) else date.fromisoformat(str(value)[:10])
 
 def _snapshot_with_unique_remessas(c,u,metric,period_start,period_end,goal=None,cached=None):
-    result=_original_meeting_metric_snapshot(c,u,metric,period_start,period_end,goal,cached)
+    if metric=='CSAT' and _is_full_week(period_start,period_end):
+        result=_csat_official_week_snapshot(c,u,period_start,period_end,goal,cached)
+    else:
+        result=_original_meeting_metric_snapshot(c,u,metric,period_start,period_end,goal,cached)
     if metric not in UNIQUE_PACKAGE_METRICS:return result
     result['unique_remessas']=None
     for item in result.get('bases',{}).values():item['unique_remessas']=None
@@ -140,6 +150,48 @@ def _snapshot_with_unique_remessas(c,u,metric,period_start,period_end,goal=None,
             for code,item in result.get('bases',{}).items():item['unique_remessas']=by_base.get(code,0)
     except (KeyError,TypeError,ValueError,sqlite3.Error):pass
     return result
+
+def _is_full_week(start,end):
+    try:
+        start=_date_value(start);end=_date_value(end)
+        return start==week(start) and end==start+timedelta(days=6)
+    except (TypeError,ValueError):return False
+
+def _csat_official_week_snapshot(c,u,start,end,goal,cached=None):
+    """Weekly CSAT must follow source semana_id; daily dates are only a trend axis."""
+    base=_original_meeting_metric_snapshot(c,u,'CSAT',start,end,goal,cached)
+    cache_row,rows=cached if cached is not None else operacional.cache(c,'CSAT')
+    if not cache_row or cache_row['error']:
+        return base
+    week_start=_date_value(start)
+    wanted=f'{week_start.isocalendar().year}-W{week_start.isocalendar().week:02d}'
+    source=goal['source_snapshot'] if goal else (u['source_name'] or u['name'])
+    base_text=goal['bases_snapshot'] if goal else u['bases']
+    codes={b.strip().split(' · ',1)[0]:b.strip() for b in base_text.split(',') if b.strip()}
+    owner=app.norm(source);n=d=0.0;dates=set();by_base={code:[0.0,0.0,set()] for code in codes}
+    has_week_key=any('semana_id' in row for row in rows)
+    if not has_week_key:
+        base['message']='CSAT sem semana oficial na carga; aguardando atualização da fonte.'
+        return base
+    for row in rows:
+        if str(row.get('semana_id') or '').strip()!=wanted:continue
+        if app.norm(str(row.get('sc') or ''))!=owner:continue
+        code=str(row.get('base') or '').strip()
+        if code and code not in codes:continue
+        rn=float(row.get('n') or 0);rd=float(row.get('d') or 0)
+        n+=rn;d+=rd
+        if row.get('dia'):dates.add(str(row['dia'])[:10])
+        if code in by_base:
+            by_base[code][0]+=rn;by_base[code][1]+=rd
+            if row.get('dia'):by_base[code][2].add(str(row['dia'])[:10])
+    value=100*n/d if d else None
+    bases={}
+    for code,label in codes.items():
+        bn,bd,bdays=by_base[code]
+        bases[code]={'label':label,'value':100*bn/bd if bd else None,
+                     'last':max(bdays) if bdays else None,'days':len(bdays)}
+    return {'value':value,'last':max(dates) if dates else None,'days':len(dates),
+            'bases':bases,'message':f'{len(dates)} dia(s) com avaliações na semana oficial {wanted}.'}
 
 app.meeting_metric_snapshot=_snapshot_with_unique_remessas
 
@@ -517,6 +569,7 @@ def leitura(c,m,start,end,compare_start=None):
     from datetime import datetime
     row,rows=operacional.cache(c,m)
     stale_unique=False
+    stale_csat_week=m=='CSAT' and bool(rows) and any(not str(r.get('semana_id') or '').strip() for r in rows)
     query_start=min(start,compare_start or start,date(end.year,end.month,1))
     query_end=min(end,today()-timedelta(days=METRICS[m][2]))
     range_available=query_end>=query_start
@@ -527,12 +580,12 @@ def leitura(c,m,start,end,compare_start=None):
     except (KeyError,TypeError,ValueError):missing_range=True
     try:age=__import__('time').time()-datetime.fromisoformat(str(row['checked_at'])).timestamp() if row and row['checked_at'] else float('inf')
     except (ValueError,TypeError):age=float('inf')
-    needs_refresh=range_available and (stale_unique or missing_range or age>=INDICATOR_REFRESH_TTL or not row or bool(row and row['error']))
+    needs_refresh=range_available and (stale_unique or stale_csat_week or missing_range or age>=INDICATOR_REFRESH_TTL or not row or bool(row and row['error']))
     if not range_available:
         return ((dict(row,error=''),rows) if row else (None,[])),'Período ainda sem data disponível para este indicador'
     if needs_refresh:
         start_refresh(m,query_start,query_end)
-    if row and (rows or not row['error']):
+    if row and (rows or not row['error']) and not stale_csat_week:
         stamp=str(row['checked_at'] or 'última carga disponível')
         state=' · atualizando em segundo plano' if needs_refresh else ''
         return (dict(row,error=''),rows),'PostgreSQL · carga '+stamp+state
