@@ -43,6 +43,8 @@ operacional.SQL['CSAT'] = f'''SELECT r.data_avaliacao::text AS dia,r.semana_id::
     GROUP BY 1,2,3,4'''
 
 UNIQUE_PACKAGE_METRICS={'SEM MOV','Retidos'}
+CLAIM_METRICS={'Avaria','Extravio','PNR'}
+INCREASE_ONLY_METRICS=UNIQUE_PACKAGE_METRICS|{'5CD'}|CLAIM_METRICS
 _original_meeting_metric_snapshot=app.meeting_metric_snapshot
 _UNIQUE_ID_KEYS=("remessa","numero_remessa","codigo_remessa","num_remessa","shipment_id","waybill")
 _UNIQUE_CACHE_LOCK=threading.Lock();_UNIQUE_REFRESHING=set();_UNIQUE_REFRESH_TTL=300
@@ -213,9 +215,24 @@ def seal(k,v): return f'<input type="hidden" name="{k}" value="{e(v)}">'
 def options(rows,sel):
     return ''.join(f'<option value="{e(v)}" {"selected" if str(v)==str(sel) else ""}>{e(label)}</option>' for v,label in rows)
 def link(**q): return '/?'+e(urlencode(q))
-def delta(v,p,m):
+def delta(v,p,m,current_count=None,previous_count=None):
     if v is None:return '<span class="amber" title="Sem resultado no período">—</span>'
     if p is None:return '<span class="amber" title="Período anterior sem resultado">Sem referência</span>'
+    if m=='5CD':
+        change=v-p;tone='amber' if abs(change)<1e-9 else ('bad' if change>0 else 'good')
+        sign='+' if change>0 else ('−' if change<0 else '')
+        amount=sign+fmt(abs(change),'5CD')
+        percent=f'{(100*change/abs(p)):+.1f}%'.replace('.',',') if p else ('novo' if change else '0,0%')
+        return f'<span class="{tone}">{amount} pacotes/dia · {percent}</span>'
+    if m in CLAIM_METRICS:
+        value_change=v-p;count_change=(current_count-previous_count) if current_count is not None and previous_count is not None else None
+        bad=value_change>0 or (count_change is not None and count_change>0)
+        good=value_change<0 and (count_change is None or count_change<=0)
+        tone='bad' if bad else ('good' if good else 'amber')
+        count_text=(f'{count_change:+d} ocorrência(s)' if count_change is not None else 'ocorrências sem comparação')
+        money_sign='+' if value_change>0 else ('−' if value_change<0 else '')
+        money_text=money_sign+fmt(abs(value_change),"Avaria") if value_change else 'R$ 0,00'
+        return f'<span class="{tone}">{count_text} · {money_text}</span>'
     if p==0:
         if v==0:return '<span class="amber">0,0%</span>'
         improved=(METRICS[m][1]=='>=' and v>p) or (METRICS[m][1]=='<=' and v<p)
@@ -303,15 +320,21 @@ def performance_limits(c,g,m,w):
     return target,minimum,source
 def outside(v,t,m):
     return v is not None and t is not None and (v<t if METRICS[m][1]=='>=' else v>t)
-def base_is_offender(value,previous,target,m):
-    """SEM MOV/Retidos só exigem justificativa quando o volume aumenta."""
-    if m in UNIQUE_PACKAGE_METRICS:
+def base_is_offender(value,previous,target,m,current_count=None,previous_count=None):
+    """Volumes e perdas exigem justificativa quando quantidade ou valor aumentam."""
+    if m in CLAIM_METRICS:
+        value_up=value is not None and previous is not None and value>previous
+        count_up=current_count is not None and previous_count is not None and current_count>previous_count
+        return value_up or count_up
+    if m in INCREASE_ONLY_METRICS:
         return value is not None and previous is not None and value>previous
     return outside(value,target,m)
-def base_status_label(value,previous,target,minimum,m):
-    if m in UNIQUE_PACKAGE_METRICS:
+def base_status_label(value,previous,target,minimum,m,current_count=None,previous_count=None):
+    if m in INCREASE_ONLY_METRICS:
         if value is None:return 'Sem resultado'
         if previous is None:return 'Sem referência'
+        if m in CLAIM_METRICS and current_count is not None and previous_count is not None:
+            return 'Aumentou · justificar' if (value>previous or current_count>previous_count) else 'Manteve ou reduziu'
         return 'Aumentou · justificar' if value>previous else 'Manteve ou reduziu'
     return status_label(value,target,minimum,m)
 def status_code(v,target,minimum,m):
@@ -319,14 +342,54 @@ def status_code(v,target,minimum,m):
     if not outside(v,target,m):return 'good'
     if minimum is not None and not outside(v,minimum,m):return 'amber'
     return 'bad'
-def value_html(v,m,target,minimum,unique_remessas=None,previous=None):
+def metric_components_by_base(u,m,start,end,cache,goal=None):
+    """Aggregate the same source rows by base for visible counts and increase checks."""
+    if m not in {'1BD','CSAT','5CD'}|CLAIM_METRICS or not cache or not cache[0] or cache[0]['error']:return {}
+    row,rows=cache
+    try:
+        first=max(start if isinstance(start,date) else date.fromisoformat(str(start)[:10]),date.fromisoformat(str(row['start'])[:10]))
+        last=min(end if isinstance(end,date) else date.fromisoformat(str(end)[:10]),date.fromisoformat(str(row['end'])[:10]),today()-timedelta(days=METRICS[m][2]))
+        if last<first:return {}
+        source=(goal.get('source_snapshot') if goal else None) or u['source_name'] or u['name']
+        base_text=(goal.get('bases_snapshot') if goal else None) or u['bases'] or ''
+        allowed={x.strip().split(' · ',1)[0] for x in str(base_text).split(',') if x.strip()}
+        owner=app.norm(str(source));raw={}
+        for item in rows:
+            day=date.fromisoformat(str(item.get('dia') or '')[:10]);code=str(item.get('base') or '').strip()
+            if not first<=day<=last or app.norm(str(item.get('sc') or ''))!=owner:continue
+            if code and code not in allowed:continue
+            slot=raw.setdefault(code,[0.0,0.0]);slot[0]+=float(item.get('n') or 0);slot[1]+=float(item.get('d') or 0)
+        out={}
+        for code,(n,d) in raw.items():
+            if m=='5CD':out[code]={'snapshots':int(round(n)),'n':n,'d':d}
+            elif m in CLAIM_METRICS:out[code]={'count':int(round(d)),'value':n,'n':n,'d':d}
+            else:out[code]={'positive':int(round(n)),'total':int(round(d)),'negative':max(0,int(round(d-n))),'n':n,'d':d}
+        return out
+    except (KeyError,TypeError,ValueError):return {}
+def metric_components(u,m,start,end,cache,goal=None,base=None):
+    grouped=metric_components_by_base(u,m,start,end,cache,goal)
+    if base is None:
+        parts={'n':sum(x['n'] for x in grouped.values()),'d':sum(x['d'] for x in grouped.values())}
+    else:parts=grouped.get(str(base))
+    if not parts:return None
+    if m=='5CD':return {'snapshots':int(round(parts['n'])),'n':parts['n'],'d':parts['d']}
+    if m in CLAIM_METRICS:return {'count':int(round(parts['d'])),'value':parts['n'],'n':parts['n'],'d':parts['d']}
+    return {'positive':int(round(parts['n'])),'total':int(round(parts['d'])),'negative':max(0,int(round(parts['d']-parts['n']))),'n':parts['n'],'d':parts['d']}
+def metric_detail(m,parts):
+    if not parts:return ''
+    if m=='1BD':return f'Entregues: {fmt(parts["positive"],"5CD")} · Não entregues: {fmt(parts["negative"],"5CD")}'
+    if m=='CSAT':return f'Avaliações positivas: {fmt(parts["positive"],"5CD")} · Negativas: {fmt(parts["negative"],"5CD")}'
+    if m in CLAIM_METRICS:return f'{parts["count"]} ocorrência(s)'
+    return ''
+def value_html(v,m,target,minimum,unique_remessas=None,previous=None,detail=''):
     tone=status_code(v,target,minimum,m)
-    if m in UNIQUE_PACKAGE_METRICS:
+    if m in INCREASE_ONLY_METRICS:
         tone=delta_tone(v,previous,m)
     value=f'<span class="{tone}">{fmt(v,m)}'+(' pacotes' if m in UNIQUE_PACKAGE_METRICS else '')+'</span>'
     if m in UNIQUE_PACKAGE_METRICS:
         count=fmt(unique_remessas,m) if unique_remessas is not None else '—'
         value+='<small class="unique-count">'+count+' remessas únicas</small>'
+    if detail:value+='<small class="metric-breakdown">'+e(detail)+'</small>'
     return value
 def delta_tone(v,p,m):
     if v is None or p is None:return 'amber'
@@ -626,6 +689,7 @@ REFRESH = r"""document.addEventListener('DOMContentLoaded',()=>{
     for(const row of rows){
       const match=fold(row.dataset.base).includes(fold(search.value))&&(!filter.value||row.dataset.group===filter.value);
       row.hidden=!match;if(match)visible++;
+      const evidence=row.nextElementSibling;if(evidence?.classList.contains('evidence-row'))evidence.hidden=!match;
     }
     document.querySelector('#encontradas').textContent=visible+' de '+rows.length+' bases';
   }
@@ -641,10 +705,153 @@ REFRESH = r"""document.addEventListener('DOMContentLoaded',()=>{
   for(const form of document.querySelectorAll('form[method=post]')){
     form.addEventListener('submit',()=>{const b=form.querySelector('button[type=submit],button:not([type])');if(b){b.disabled=true;b.textContent='Salvando…'}});
   }
+  for(const details of document.querySelectorAll('details.evidence-loader')){
+    details.addEventListener('toggle',async()=>{
+      if(!details.open||details.dataset.loaded==='1')return;
+      const box=details.querySelector('.evidence-content');box.innerHTML='<p class="muted">Consultando os registros da base…</p>';
+      try{const response=await fetch(details.dataset.url,{credentials:'same-origin'});box.innerHTML=await response.text();details.dataset.loaded='1'}
+      catch(error){box.innerHTML='<p class="bad">Falha ao consultar as remessas. Feche e abra para tentar novamente.</p>'}
+    });
+  }
   const current=document.querySelector('.indicators .on');if(current)current.parentElement.scrollLeft=Math.max(0,current.offsetLeft-current.parentElement.offsetLeft-55);
   const live=document.querySelector('.live');if(live?.dataset.refreshing==='1'){const retry='indicator-refresh:'+location.pathname+location.search+':'+live.dataset.checkedAt;if(!sessionStorage.getItem(retry)){sessionStorage.setItem(retry,'1');setTimeout(()=>location.reload(),2500)}}
   setInterval(()=>{if(document.querySelector('.live')&&!editing&&!document.hidden&&!document.querySelector('details[open]')&&!search?.value&&!filter?.value&&!['INPUT','TEXTAREA','SELECT','BUTTON','A'].includes(document.activeElement.tagName))location.reload()},300000);
 });"""
+
+EVIDENCE_CACHE={};EVIDENCE_CACHE_LOCK=threading.Lock();EVIDENCE_CACHE_TTL=180
+def _evidence_scope_codes(u):
+    return {b.strip().split(' · ',1)[0] for b in str(u['bases'] or '').split(',') if b.strip()}
+def fetch_base_evidence(metric,start,end,u,code):
+    key=(metric,start,end,str(u['id']),str(code));now=__import__('time').monotonic()
+    with EVIDENCE_CACHE_LOCK:
+        cached=EVIDENCE_CACHE.get(key)
+        if cached and now-cached[0]<EVIDENCE_CACHE_TTL:return cached[1]
+    rm=operacional.RM;sc=str(u['source_name'] or u['name']);base=str(code);rows=[]
+    if metric in CLAIM_METRICS:
+        url=os.environ.get('JPM_AVARIA_URL') or os.environ.get('JT_AVARIA_URL') or 'https://j-t-avaria-extravio-pnr.onrender.com'
+        parsed=urllib.parse.urlparse(url)
+        if parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:raise ValueError('URL da fonte oficial de arbitragem inválida.')
+        req=urllib.request.Request(url.rstrip('/')+'/api/dados',headers={'Accept':'application/json'},method='GET')
+        with urllib.request.urlopen(req,timeout=90) as response:payload=json.load(response)
+        if not isinstance(payload,dict) or not isinstance(payload.get('rows'),list):raise ValueError('Resposta inválida da fonte de arbitragem.')
+        def norm(value):return app.norm(str(value or ''))
+        final={'PROCESSO ENCERRADO','ARBITRAGEM FINALIZADA'}
+        for item in payload['rows']:
+            if not isinstance(item,dict) or item.get('tipo')!=metric:continue
+            day=str(item.get('fechada_em') or item.get('data') or '')[:10]
+            if not day or not start<=day<=end or str(item.get('codigo_base') or item.get('base') or '').strip()!=base:continue
+            if norm(item.get('status')) not in final or norm(item.get('situacao_financeira')) not in ('','FINALIZADO'):continue
+            owners={norm(item.get(field)) for field in ('coordenador','supervisor') if item.get(field)}
+            if norm(sc) not in owners:continue
+            rows.append({'dia':day,'base':base,'remessa':str(item.get('remessa') or item.get('numero_remessa') or item.get('tracking') or ''),'detail':item})
+    else:
+        ident=_remessa_identifier('r')
+        common="COALESCE(NULLIF(to_jsonb(r)->>'ticket',''),NULLIF(to_jsonb(r)->>'tracking',''),NULLIF(to_jsonb(r)->>'declaracao',''))"
+        if metric in ('1BD','5CD'):
+            table='jt_1bd_registros' if metric=='1BD' else 'jt_5cd_registros'
+            day='data_avaliacao' if metric=='1BD' else 'data_relatorio'
+            sql=f"""SELECT r.{day}::text AS dia,g.codigo::text AS base,COALESCE({ident},'') AS remessa,
+                {common} AS referencia,to_jsonb(r)::text AS detalhe
+                FROM public.{table} r JOIN public.jt_1bd_gestao g ON g.base_chave=r.base_chave
+                WHERE r.{day} BETWEEN %s AND %s AND upper(trim(g.rm))=upper(trim(%s))
+                  AND upper(trim(g.sc))=upper(trim(%s)) AND g.codigo::text=%s
+                ORDER BY r.{day},remessa LIMIT 201"""
+            params=[start,end,rm,sc,base]
+        elif metric=='CSAT':
+            code_expr=operacional.code('r')
+            sql=f"""SELECT r.data_avaliacao::text AS dia,{code_expr} AS base,COALESCE({ident},'') AS remessa,
+                {common} AS referencia,to_jsonb(r)::text AS detalhe
+                FROM public.jt_csat_registros r WHERE r.data_avaliacao BETWEEN %s AND %s
+                  AND upper(trim(r.rm))=upper(trim(%s)) AND upper(trim(r.sc))=upper(trim(%s))
+                  AND {code_expr}=%s ORDER BY r.data_avaliacao,remessa LIMIT 201"""
+            params=[start,end,rm,sc,base]
+        elif metric in UNIQUE_PACKAGE_METRICS:
+            code_expr=operacional.code('r');indicator='sem_mov' if metric=='SEM MOV' else 'retidos'
+            sql=f"""SELECT r.data::text AS dia,{code_expr} AS base,COALESCE({ident},'') AS remessa,
+                {common} AS referencia,to_jsonb(r)::text AS detalhe
+                FROM public.sem_mov_retidos_detalhe r WHERE r.data BETWEEN %s AND %s
+                  AND upper(trim(r.rm))=upper(trim(%s)) AND upper(trim(r.sc))=upper(trim(%s))
+                  AND r.indicador=%s AND r.aging_valor>3 AND {code_expr}=%s
+                  AND {_claim_exclusion_sql()} AND {ident} IS NOT NULL
+                ORDER BY r.data,remessa LIMIT 201"""
+            params=[start,end,rm,sc,indicator,base]
+        elif metric=='C2C':
+            sql="""SELECT r.data_envio::date::text AS dia,b.codigo_base::text AS base,trim(r.remessa) AS remessa,
+                COALESCE(NULLIF(to_jsonb(r)->>'ticket',''),NULLIF(to_jsonb(r)->>'tracking','')) AS referencia,
+                to_jsonb(r)::text AS detalhe
+                FROM public.c2c_remessas r JOIN public.c2c_bases b ON b.codigo_base=r.base_key
+                WHERE r.data_envio::date BETWEEN %s AND %s AND upper(trim(b.rm))=upper(trim(%s))
+                  AND upper(trim(b.sc))=upper(trim(%s)) AND b.ativo=TRUE AND b.codigo_base::text=%s
+                  AND NULLIF(trim(r.remessa),'') IS NOT NULL ORDER BY r.data_envio,remessa LIMIT 201"""
+            params=[start,end,rm,sc,base]
+        elif metric in ('T0','Shipping Time'):
+            table='t0_diario' if metric=='T0' else 'shipping_time_diario';day='data'
+            code_expr=operacional.code('r')
+            extra=" AND upper(trim(r.rm))=upper(trim(%s))" if metric=='T0' else ''
+            sql=f"""SELECT r.{day}::text AS dia,{code_expr} AS base,COALESCE({ident},'') AS remessa,
+                {common} AS referencia,to_jsonb(r)::text AS detalhe
+                FROM public.{table} r WHERE r.{day} BETWEEN %s AND %s AND upper(trim(r.sc))=upper(trim(%s))
+                  AND {code_expr}=%s{extra} ORDER BY r.{day},remessa LIMIT 201"""
+            params=[start,end,sc,base]+([rm] if metric=='T0' else [])
+        elif metric=='Custo':
+            return {'rows':[],'message':'O Custo é publicado por competência e não possui remessas individuais na fonte.'}
+        elif metric=='SLA':
+            return {'rows':[],'message':'SLA Resumo: a fonte consultada contém somente totais consolidados, sem remessas individuais.'}
+        else:return {'rows':[],'message':'A fonte deste indicador não disponibiliza registros por remessa.'}
+        records=operacional.request_rows(sql,params,('dia','base','remessa','detalhe'))
+        for record in records:
+            detail=record.get('detalhe')
+            if isinstance(detail,str):
+                try:detail=json.loads(detail)
+                except ValueError:detail={}
+            rows.append({'dia':record.get('dia'),'base':record.get('base'),'remessa':record.get('remessa') or record.get('referencia') or '','detail':detail if isinstance(detail,dict) else {}})
+    result={'rows':rows[:200],'truncated':len(rows)>200,'message':'','metric':metric}
+    with EVIDENCE_CACHE_LOCK:EVIDENCE_CACHE[key]=(now,result)
+    return result
+def render_evidence(data):
+    if data.get('message'):return '<p class="muted">'+e(data['message'])+'</p>'
+    rows=data.get('rows') or []
+    if not rows:return '<p class="muted">Nenhuma remessa ou registro individual nesta base e período.</p>'
+    metric=data.get('metric','')
+    private_tokens=('cpf','telefone','celular','email','e-mail','endereco','endereço','destinatario','destinatário','cliente_nome','nome_cliente')
+    def first(record,keys):
+        for key in keys:
+            value=record.get(key)
+            if value not in (None,''):return str(value)
+        return ''
+    out=['<div class="evidence-table-wrap"><table class="evidence-table"><tr><th>Data</th><th>Remessa</th><th>Situação</th><th>Valor</th><th>Informações</th></tr>']
+    for index,row in enumerate(rows,1):
+        detail=row.get('detail') or {}
+        day=str(row.get('dia') or first(detail,('data','data_avaliacao','data_relatorio','fechada_em','declarada_em','data_envio')))[:10]
+        shipment=str(row.get('remessa') or first(detail,('remessa','numero_remessa','codigo_remessa','num_remessa','shipment_id','waybill','tracking','ticket')) or 'Sem número individual')
+        status=first(detail,('status','entregue','avaliacao','situacao_financeira','aging_valor','categoria','tipo'))
+        if metric=='1BD':
+            flag=str(detail.get('entregue','')).strip().lower()
+            if flag:status='Entregue' if flag in ('1','true','t','sim','yes','s','positivo','entregue') else 'Não entregue'
+        elif metric=='CSAT':
+            flag=str(detail.get('avaliacao','')).strip().lower()
+            if flag:status='Positiva' if flag in ('1','true','t','sim','yes','s','positivo') else 'Negativa'
+        amount=first(detail,('valor','valor_centavos','valor_arbitrado','custo'))
+        if amount and 'centavos' in ' '.join(detail.keys()).lower():
+            try:amount=fmt(float(amount)/100,'Avaria')
+            except (TypeError,ValueError):pass
+        elif amount and any(key in detail for key in ('valor','valor_arbitrado','custo')):
+            try:amount=fmt(float(amount),'Avaria')
+            except (TypeError,ValueError):pass
+        extras=[]
+        for key,value in detail.items():
+            k=str(key)
+            if any(token in k.lower() for token in private_tokens) or value in (None,''):continue
+            if k.lower() in {'remessa','numero_remessa','codigo_remessa','num_remessa','shipment_id','waybill','tracking','ticket','status','entregue','avaliacao','situacao_financeira','valor','valor_centavos','valor_arbitrado','custo'}:continue
+            text=str(value).strip()
+            if text:extras.append((k,text[:240]))
+            if len(extras)>=20:break
+        info='<details><summary>Ver dados da remessa</summary><dl>'+''.join('<dt>'+e(k)+'</dt><dd>'+e(v)+'</dd>' for k,v in extras)+'</dl></details>' if extras else '—'
+        out.append('<tr><td>'+e(day or '—')+'</td><td>'+e(shipment)+'</td><td>'+e(status or '—')+'</td><td>'+e(amount or '—')+'</td><td>'+info+'</td></tr>')
+    out.append('</table></div>')
+    if data.get('truncated'):out.append('<p class="muted">Exibindo as primeiras 200 remessas; reduza o período para ver o restante.</p>')
+    return ''.join(out)
+
 class Portal(original):
     def send_header(self,key,value):
         if key.lower()=='content-security-policy':
@@ -655,6 +862,8 @@ class Portal(original):
     def do_GET(self):
         reset_pg_request_cache()
         route=urlsplit(self.path)
+        if route.path=='/api/remessas':
+            self.remessas(route.query);return
         if route.path not in ('/','/meeting'):return super().do_GET()
         self.sid,self.sess,self.u=self.session()
         if not self.u:return self.login_page()
@@ -662,6 +871,28 @@ class Portal(original):
         try:
             with app.db() as c:self.page('Central de reuniões',self.workspace(c,q))
         except (ValueError,KeyError):self.error('Filtro inválido.')
+    def remessas(self,query):
+        self.sid,self.sess,self.u=self.session()
+        if not self.u:
+            body='<p class="bad">Faça login novamente para consultar as remessas.</p>'
+        else:
+            q={k:v[0] for k,v in parse_qs(query).items()}
+            try:
+                metric=q.get('m','');start=valid_day(q.get('start',''));end=valid_day(q.get('end',''));uid=int(q.get('uid','0'));code=q.get('base','').strip()
+                if metric not in METRICS or metric=='SLA' or not code or end<start or (end-start).days>366:raise ValueError('Filtro de remessas inválido.')
+                with app.db() as c:
+                    users=ficha.participants(c,self.u);u=byid(users,uid)
+                    if not u or (self.u['role']!='admin' and int(u['id'])!=int(self.u['id'])):raise ValueError('Acesso restrito a este S/C.')
+                    if code not in _evidence_scope_codes(u):raise ValueError('Base fora da gestão do S/C selecionado.')
+                result=fetch_base_evidence(metric,iso(start),iso(end),u,code)
+                body=render_evidence(result)
+            except (KeyError,ValueError,OSError,RuntimeError,urllib.error.URLError) as exc:
+                body='<p class="bad" role="alert">Não foi possível carregar as remessas: '+e(str(exc))+'</p>'
+        self.send_response(200)
+        self.send_header('Content-Type','text/html; charset=utf-8')
+        self.send_header('Cache-Control','no-store')
+        self.end_headers()
+        self.wfile.write(body.encode('utf-8'))
     def workspace(self,c,q):
         global PG_ERROR,PG_GOAL_ERROR
         admin=self.u['role']=='admin'
@@ -752,13 +983,19 @@ class Portal(original):
             for x in users:
                 k=(x['id'],m);g=current.get(k);p=past.get(k)
                 s=snap(c,x,m,start,g,metric_cache,end);v=total(s,g);previous_snapshot=snap(c,x,m,prev_start,p,metric_cache,prev_end);before=total(previous_snapshot,p)
-                target,minimum,_=performance_limits(c,g,m,w);prev_target,prev_minimum,_=performance_limits(c,p,m,prev);base=s['bases'];bad=[b for b,t in base.items() if base_is_offender(t['value'],previous_snapshot['bases'].get(b,{}).get('value'),target,m)]
+                target,minimum,_=performance_limits(c,g,m,w);prev_target,prev_minimum,_=performance_limits(c,p,m,prev);base=s['bases']
+                now_parts=metric_components_by_base(x,m,start,end,metric_cache,g)
+                past_parts=metric_components_by_base(x,m,prev_start,prev_end,metric_cache,p)
+                bad=[b for b,t in base.items() if base_is_offender(t['value'],previous_snapshot['bases'].get(b,{}).get('value'),target,m,now_parts.get(b,{}).get('count'),past_parts.get(b,{}).get('count'))]
                 counts=f'{len(bad)} / {sum(not (replies.get((x["id"],b)) and replies[(x["id"],b) ]["sc_reason"].strip() and replies[(x["id"],b)]["manager_reason"].strip()) for b in bad)}' if target is not None and any(t['value'] is not None for t in base.values()) else 'Sem referência'
                 goal=planned.get(k)
                 sort_value=(v if METRICS[m][1]=='>=' else -v) if v is not None else 0
                 month_snapshot=period_snap(c,x,m,month_bounds[0],month_bounds[1],month_cache) if month_cache and month_cache[0] else None
                 month_value=month_snapshot.get('value') if month_snapshot else None
-                ranking.append(((v is None,sort_value,x['name']),f'<tr><td><a href="{link(**(ctx|{"uid":x["id"],"view":"reuniao"}))}">{e(x["name"])}</a></td><td>{value_html(month_value,m,target,minimum,month_snapshot.get("unique_remessas") if month_snapshot else None)}</td><td>{value_html(before,m,prev_target,prev_minimum,previous_snapshot.get("unique_remessas"))}</td><td>{value_html(v,m,target,minimum,s.get("unique_remessas"),before)}</td><td>{delta(v,before,m)}</td><td>{counts}</td><td>{fmt(goal["target"] if goal else None,m)}</td></tr>'))
+                current_parts=metric_components(x,m,start,end,metric_cache,g)
+                previous_parts=metric_components(x,m,prev_start,prev_end,metric_cache,p)
+                month_parts=metric_components(x,m,month_bounds[0],month_bounds[1],month_cache,g)
+                ranking.append(((v is None,sort_value,x['name']),f'<tr><td><a href="{link(**(ctx|{"uid":x["id"],"view":"reuniao"}))}">{e(x["name"])}</a></td><td>{value_html(month_value,m,target,minimum,month_snapshot.get("unique_remessas") if month_snapshot else None,detail=metric_detail(m,month_parts))}</td><td>{value_html(before,m,prev_target,prev_minimum,previous_snapshot.get("unique_remessas"),detail=metric_detail(m,previous_parts))}</td><td>{value_html(v,m,target,minimum,s.get("unique_remessas"),before,metric_detail(m,current_parts))}</td><td>{delta(v,before,m,current_parts.get("count") if current_parts else None,previous_parts.get("count") if previous_parts else None)}</td><td>{counts}</td><td>{fmt(goal["target"] if goal else None,m)}</td></tr>'))
             out.extend(row for _,row in sorted(ranking))
             out.append('</table></div>')
             if not month_cache or not month_cache[0]:out.append('<p class="amber">Acumulado mensal indisponível: '+e(month_error or 'não foi possível consultar o período')+'</p>')
@@ -768,8 +1005,10 @@ class Portal(original):
         v=total(s,g);before=total(ps,p);target,minimum,source=performance_limits(c,g,m,w);prev_target,prev_minimum,_=performance_limits(c,p,m,prev)
         month_snapshot=period_snap(c,u,m,month_bounds[0],month_bounds[1],month_cache) if month_cache and month_cache[0] else None
         month_value=month_snapshot.get('value') if month_snapshot else None
-        month_card=f'<div><small>Acumulado do mês até {month_bounds[1]:%d/%m}</small><b>{value_html(month_value,m,target,minimum,month_snapshot.get("unique_remessas"))}</b></div>' if month_snapshot else ''
-        out.append(f'<section class="performance"><h2>{e(u["name"])}</h2><div class="metrics"><div><small>{period_label(prev_start,prev_end)}</small><b>{value_html(before,m,prev_target,prev_minimum,ps.get("unique_remessas"))}</b></div><div><small>{period_label(start,end)}</small><b>{value_html(v,m,target,minimum,s.get("unique_remessas"),before)}</b></div><div><small>Variação do período</small><b>{delta(v,before,m)}</b></div>{month_card}')
+        current_parts=metric_components(u,m,start,end,metric_cache,g);previous_parts=metric_components(u,m,prev_start,prev_end,metric_cache,p)
+        month_parts=metric_components(u,m,month_bounds[0],month_bounds[1],month_cache,g)
+        month_card=f'<div><small>Acumulado do mês até {month_bounds[1]:%d/%m}</small><b>{value_html(month_value,m,target,minimum,month_snapshot.get("unique_remessas"),detail=metric_detail(m,month_parts))}</b></div>' if month_snapshot else ''
+        out.append(f'<section class="performance"><h2>{e(u["name"])}</h2><div class="metrics"><div><small>{period_label(prev_start,prev_end)}</small><b>{value_html(before,m,prev_target,prev_minimum,ps.get("unique_remessas"),detail=metric_detail(m,previous_parts))}</b></div><div><small>{period_label(start,end)}</small><b>{value_html(v,m,target,minimum,s.get("unique_remessas"),before,metric_detail(m,current_parts))}</b></div><div><small>Variação do período</small><b>{delta(v,before,m,current_parts.get("count") if current_parts else None,previous_parts.get("count") if previous_parts else None)}</b></div>{month_card}')
         t=raw(future['target'] if future else None)
         if admin and not (future and future['complete']):
             fields=hidden+seal('old',t)+f'<label>Meta para {period_label(nxt_start,nxt_end)} · {e(METRICS[m][0])}<input type="number" min="0" step="any" name="value" required value="{t}"></label>'
@@ -783,7 +1022,9 @@ class Portal(original):
             official=raw(ficha.limits(c,m,w))
             out.append('<details><summary>Configurar limite oficial por base</summary>'+self.form('/gravar/limite',hidden+seal('old',official)+f'<label>Vigente desde {period_label(start,end)} · todos os S/C<input type="number" name="value" step="any" min="0" required value="{official}"></label>','Salvar limite')+'</details>')
         present=[t['value'] for t in s['bases'].values() if t['value'] is not None]
-        badcodes=[code for code,t in s['bases'].items() if base_is_offender(t['value'],ps['bases'].get(code,{}).get('value'),target,m)]
+        now_by_base=metric_components_by_base(u,m,start,end,metric_cache,g)
+        past_by_base=metric_components_by_base(u,m,prev_start,prev_end,metric_cache,p)
+        badcodes=[code for code,t in s['bases'].items() if base_is_offender(t['value'],ps['bases'].get(code,{}).get('value'),target,m,now_by_base.get(code,{}).get('count'),past_by_base.get(code,{}).get('count'))]
         pending=sum(not (replies.get((uid,code)) and replies[(uid,code)]['sc_reason'].strip() and replies[(uid,code)]['manager_reason'].strip()) for code in badcodes)
         if present and target is not None:
             out.append(f'<div class="tally"><span><b>{len(present)}</b> com resultado</span><span><b class="bad">{len(badcodes)}</b> fora da meta</span><span><b class="amber">{pending}</b> bases sem as 2 justificativas</span></div>')
@@ -795,14 +1036,19 @@ class Portal(original):
         def rank(code):
             x=s['bases'].get(code,{}).get('value')
             y=ps['bases'].get(code,{}).get('value')
-            return (not base_is_offender(x,y,target,m), (x if METRICS[m][1]=='>=' else -x) if x is not None else float('inf'),code)
+            return (not base_is_offender(x,y,target,m,now_by_base.get(code,{}).get('count'),past_by_base.get(code,{}).get('count')), (x if METRICS[m][1]=='>=' else -x) if x is not None else float('inf'),code)
         for code in sorted(codes,key=rank):
             b=s['bases'].get(code,{});old=ps['bases'].get(code,{});mb=month_bases.get(code,{})
             base_label=b.get('label') or old.get('label') or mb.get('label') or code
-            monthly_value=mb.get('value');x=b.get('value');y=old.get('value');bad=base_is_offender(x,y,target,m);entry=replies.get((uid,code));sc_reason=entry['sc_reason'].strip() if entry else '';manager_reason=entry['manager_reason'].strip() if entry else '';complete=bool(sc_reason and manager_reason)
-            state=base_status_label(x,y,target,minimum,m)
+            monthly_value=mb.get('value');x=b.get('value');y=old.get('value');now_parts=now_by_base.get(code);past_parts=past_by_base.get(code)
+            current_count=now_parts.get('count') if now_parts else None;previous_count=past_parts.get('count') if past_parts else None
+            bad=base_is_offender(x,y,target,m,current_count,previous_count);entry=replies.get((uid,code));sc_reason=entry['sc_reason'].strip() if entry else '';manager_reason=entry['manager_reason'].strip() if entry else '';complete=bool(sc_reason and manager_reason)
+            state=base_status_label(x,y,target,minimum,m,current_count,previous_count)
             group=('respondida' if complete else 'pendente') if bad else ('sem' if target is None or x is None else 'dentro')
-            out.append(f'<tr id="base-{e(code)}" data-base="{e(str(code)+" "+base_label)}" data-group="{group}"><td>{e(base_label)}</td><td>{value_html(monthly_value,m,target,minimum,mb.get("unique_remessas"))}</td><td>{value_html(y,m,prev_target,prev_minimum,old.get("unique_remessas"))}</td><td>{value_html(x,m,target,minimum,b.get("unique_remessas"),y)}</td><td>{delta(x,y,m)}</td><td><strong class="{status_code(x,target,minimum,m)}">{state}</strong>')
+            month_base_parts=metric_components(u,m,month_bounds[0],month_bounds[1],month_cache,g,code)
+            current_base_parts=metric_components(u,m,start,end,metric_cache,g,code)
+            previous_base_parts=metric_components(u,m,prev_start,prev_end,metric_cache,p,code)
+            out.append(f'<tr id="base-{e(code)}" data-base="{e(str(code)+" "+base_label)}" data-group="{group}"><td>{e(base_label)}</td><td>{value_html(monthly_value,m,target,minimum,mb.get("unique_remessas"),detail=metric_detail(m,month_base_parts))}</td><td>{value_html(y,m,prev_target,prev_minimum,old.get("unique_remessas"),detail=metric_detail(m,previous_base_parts))}</td><td>{value_html(x,m,target,minimum,b.get("unique_remessas"),y,metric_detail(m,current_base_parts))}</td><td>{delta(x,y,m,current_count,previous_count)}</td><td><strong class="{status_code(x,target,minimum,m)}">{state}</strong>')
             if bad:
                 field='manager_reason' if admin else 'sc_reason';value=manager_reason if admin else sc_reason;label='gestor regional' if admin else 'S/C'
                 last_label='Última justificativa do S/C' if admin else 'Sua última justificativa'
@@ -811,6 +1057,9 @@ class Portal(original):
                 if not PG_ERROR:out.append('<details open><summary>'+('Editar' if value else 'Preencher')+' justificativa do '+label+'</summary>'+self.form('/gravar/justificativa',hidden+seal('code',code)+seal('old',value)+'<label>Justificativa do '+label+'<textarea aria-label="Justificativa do '+label+'" name="reason" required>'+e(value)+'</textarea></label>','Salvar justificativa')+'</details>')
                 out.append('</section></div>')
             out.append('</td></tr>')
+            if m!='SLA':
+                evidence_url='/api/remessas?'+urlencode({'m':m,'start':iso(start),'end':iso(end),'uid':uid,'base':code})
+                out.append('<tr class="evidence-row"><td colspan="6"><details class="evidence-loader" data-url="'+e(evidence_url)+'"><summary>Ver remessas e informações da base</summary><div class="evidence-content"><p class="muted">Abra para carregar os registros relacionados ao período.</p></div></details></td></tr>')
         if not codes:out.append('<tr><td colspan="6">Sem dados por base disponíveis neste período.</td></tr>')
         return ''.join(out)+'</table></div>'
     def do_POST(self):
@@ -862,13 +1111,15 @@ class Portal(original):
                 elif path=='/gravar/justificativa':
                     code=f['code'];g=goals_for(c,start,end).get((uid,m));s=snap(c,u,m,start,g,live,end);target,minimum,_=performance_limits(c,g,m,w)
                     past_start=start-timedelta(days=7);past_end=end-timedelta(days=7);past_goal=goals_for(c,past_start,past_end).get((uid,m));past_snapshot=snap(c,u,m,past_start,past_goal,live,past_end)
-                    if not base_is_offender(s['bases'].get(code,{}).get('value'),past_snapshot['bases'].get(code,{}).get('value'),target,m):raise ValueError('Esta base não é ofensora na regra do indicador. SEM MOV e Retidos só exigem justificativa quando o volume aumenta em relação ao período anterior.')
+                    current_parts=metric_components(u,m,start,end,live,g,code)
+                    previous_parts=metric_components(u,m,past_start,past_end,live,past_goal,code)
+                    if not base_is_offender(s['bases'].get(code,{}).get('value'),past_snapshot['bases'].get(code,{}).get('value'),target,m,current_parts.get('count') if current_parts else None,previous_parts.get('count') if previous_parts else None):raise ValueError('Esta base não apresentou aumento de volume ou de valor em relação ao período anterior.')
                     reason=f['reason'];field='manager_reason' if admin else 'sc_reason'
                     if not reason:raise ValueError('A justificativa do seu perfil é obrigatória.')
                     if not reason:raise ValueError('A justificativa do seu perfil é obrigatória.')
                     monthly=period_snap(c,u,m,*month_period(start,m,end),live).get('value') if live else None
                     value=s['bases'].get(code,{}).get('value')
-                    reason_status=base_status_label(value,past_snapshot['bases'].get(code,{}).get('value'),target,minimum,m)
+                    reason_status=base_status_label(value,past_snapshot['bases'].get(code,{}).get('value'),target,minimum,m,current_parts.get('count') if current_parts else None,previous_parts.get('count') if previous_parts else None)
                     save_pg_reason(c,scope,m,uid,code,reason,admin,self.u['id'],value,monthly,target,minimum,reason_status,f['old'])
                     c.execute('INSERT OR IGNORE INTO meeting_reasons(week,metric,uid,code,reason,actor,sc_reason,manager_reason) VALUES(?,?,?,?,?,?,?,?)',(scope,m,uid,code,'',self.u['id'],'',''))
                     c.execute(f'UPDATE meeting_reasons SET {field}=?,actor=? WHERE week=? AND metric=? AND uid=? AND code=?',(reason,self.u['id'],scope,m,uid,code))
@@ -914,6 +1165,7 @@ section,.scroll{background:#fff;border:1px solid var(--line);border-radius:12px;
 @media(hover:hover){nav a:hover,tr:not(:first-child):hover td{background:#f6f8fa}.indicators a.on:hover{background:#9f172a;color:white}button:hover{filter:brightness(.94)}}
 @media(max-width:740px){.metrics{grid-template-columns:1fr 1fr}.live{text-align:left}.attendance form{margin:0;width:100%}.filters label,.tools label{flex:1;min-width:130px}th,td{padding:9px}.weekmark{font-size:12px}}
 @media(prefers-reduced-motion:no-preference){button,a,input,select{transition:background-color .14s,border-color .14s,box-shadow .14s}.performance,.attendance{animation:arrive .16s ease-out}@keyframes arrive{from{opacity:.75;transform:translateY(2px)}to{opacity:1;transform:translateY(0)}}}"""
+apresentacao.STYLES['reuniao'] += """.evidence-row td{padding:2px 12px 12px}.evidence-loader{padding:4px 0}.evidence-content{padding:8px 0}.evidence-table-wrap{overflow:auto;max-height:48vh;border:1px solid var(--line);border-radius:8px}.evidence-table{min-width:780px;font-size:13px}.evidence-table th{position:sticky;top:0}.evidence-table td{vertical-align:top}.evidence-table details{padding:0}.evidence-table dl{display:grid;grid-template-columns:max-content minmax(120px,1fr);gap:3px 10px;max-width:620px;margin:8px 0}.evidence-table dt{font-weight:650;color:var(--muted)}.evidence-table dd{margin:0;overflow-wrap:anywhere}.metric-breakdown{font-size:11px;font-weight:500;color:var(--muted);display:block;margin-top:2px}"""
 # Os registros operacionais da Central ficam no PostgreSQL da VM via JT API.
 # O SQLite local é usado somente como cache transacional da aplicação no Render.
 REMOTE_TABLES=(
