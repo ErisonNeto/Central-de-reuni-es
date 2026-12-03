@@ -383,9 +383,12 @@ def metric_components(u,m,start,end,cache,goal=None,base=None):
     return {'positive':int(round(parts['n'])),'total':int(round(parts['d'])),'negative':max(0,int(round(parts['d']-parts['n']))),'n':parts['n'],'d':parts['d']}
 def metric_detail(m,parts):
     if not parts:return ''
-    if m=='1BD':return f'Entregues: {fmt(parts["positive"],"5CD")} · Não entregues: {fmt(parts["negative"],"5CD")}'
-    if m=='CSAT':return f'Avaliações positivas: {fmt(parts["positive"],"5CD")} · Negativas: {fmt(parts["negative"],"5CD")}'
-    if m in CLAIM_METRICS:return f'{parts["count"]} ocorrência(s)'
+    if m=='1BD':
+        return '<span class="metric-detail-label">Entregues</span><b class="metric-detail-value">'+e(fmt(parts["positive"],"5CD"))+'</b><span class="metric-detail-label">Não entregues</span><b class="metric-detail-value">'+e(fmt(parts["negative"],"5CD"))+'</b>'
+    if m=='CSAT':
+        return '<span class="metric-detail-label">Positivas</span><b class="metric-detail-value">'+e(fmt(parts["positive"],"5CD"))+'</b><span class="metric-detail-label">Negativas</span><b class="metric-detail-value">'+e(fmt(parts["negative"],"5CD"))+'</b>'
+    if m in CLAIM_METRICS:
+        return '<span class="metric-detail-label">Ocorrências</span><b class="metric-detail-value">'+e(str(parts["count"]))+'</b>'
     return ''
 def value_html(v,m,target,minimum,unique_remessas=None,previous=None,detail=''):
     tone=status_code(v,target,minimum,m)
@@ -395,7 +398,7 @@ def value_html(v,m,target,minimum,unique_remessas=None,previous=None,detail=''):
     if m in UNIQUE_PACKAGE_METRICS:
         count=fmt(unique_remessas,m) if unique_remessas is not None else '—'
         value+='<small class="unique-count">'+count+' remessas únicas</small>'
-    if detail:value+='<small class="metric-breakdown">'+e(detail)+'</small>'
+    if detail:value+='<small class="metric-breakdown">'+detail+'</small>'
     return value
 def delta_tone(v,p,m):
     if v is None or p is None:return 'amber'
@@ -1171,7 +1174,7 @@ section,.scroll{background:#fff;border:1px solid var(--line);border-radius:12px;
 @media(hover:hover){nav a:hover,tr:not(:first-child):hover td{background:#f6f8fa}.indicators a.on:hover{background:#9f172a;color:white}button:hover{filter:brightness(.94)}}
 @media(max-width:740px){.metrics{grid-template-columns:1fr 1fr}.live{text-align:left}.attendance form{margin:0;width:100%}.filters label,.tools label{flex:1;min-width:130px}th,td{padding:9px}.weekmark{font-size:12px}}
 @media(prefers-reduced-motion:no-preference){button,a,input,select{transition:background-color .14s,border-color .14s,box-shadow .14s}.performance,.attendance{animation:arrive .16s ease-out}@keyframes arrive{from{opacity:.75;transform:translateY(2px)}to{opacity:1;transform:translateY(0)}}}"""
-apresentacao.STYLES['reuniao'] += """.evidence-row td{padding:2px 12px 12px}.evidence-loader{padding:4px 0}.evidence-content{padding:8px 0}.evidence-table-wrap{overflow:auto;max-height:48vh;border:1px solid var(--line);border-radius:8px}.evidence-table{min-width:780px;font-size:13px}.evidence-table th{position:sticky;top:0}.evidence-table td{vertical-align:top}.evidence-table details{padding:0}.evidence-table dl{display:grid;grid-template-columns:max-content minmax(120px,1fr);gap:3px 10px;max-width:620px;margin:8px 0}.evidence-table dt{font-weight:650;color:var(--muted)}.evidence-table dd{margin:0;overflow-wrap:anywhere}.metric-breakdown{font-size:11px;font-weight:500;color:var(--muted);display:block;margin-top:2px}"""
+apresentacao.STYLES['reuniao'] += """.evidence-row td{padding:2px 12px 12px}.evidence-loader{padding:4px 0}.evidence-content{padding:8px 0}.evidence-table-wrap{overflow:auto;max-height:48vh;border:1px solid var(--line);border-radius:8px}.evidence-table{min-width:780px;font-size:13px}.evidence-table th{position:sticky;top:0}.evidence-table td{vertical-align:top}.evidence-table details{padding:0}.evidence-table dl{display:grid;grid-template-columns:max-content minmax(120px,1fr);gap:3px 10px;max-width:620px;margin:8px 0}.evidence-table dt{font-weight:650;color:var(--muted)}.evidence-table dd{margin:0;overflow-wrap:anywhere}.metric-breakdown{font-size:10px;font-weight:500;color:var(--muted);display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:8px;row-gap:1px;line-height:1.35;margin-top:4px;white-space:nowrap}.metric-detail-label{font-weight:500;text-align:left}.metric-detail-value{font-size:10px;font-weight:700;color:var(--ink);text-align:right}"""
 # Os registros operacionais da Central ficam no PostgreSQL da VM via JT API.
 # O SQLite local é usado somente como cache transacional da aplicação no Render.
 REMOTE_TABLES=(
