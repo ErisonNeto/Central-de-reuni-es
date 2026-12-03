@@ -1103,7 +1103,8 @@ class Portal(original):
             if path=='/gravar/justificativa':
                 with app.db() as c:
                     if byid(ficha.participants(c,self.u),int(f['uid'])) is None:return self.error('Acesso restrito.',403)
-                    live,_=leitura(c,m,start,end,start-timedelta(days=7))
+                    # Salvar usa o snapshot já carregado; não espera a JT API numa requisição de gravação.
+                    live=operacional.cache(c,m)
             with app.db() as c:
                 c.execute('BEGIN IMMEDIATE')
                 uid=int(f['person'] if path=='/gravar/presenca' else f['uid'])
