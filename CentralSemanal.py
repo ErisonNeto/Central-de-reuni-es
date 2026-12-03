@@ -380,7 +380,7 @@ def pg_credentials():
     return url,key
 def pg_call(endpoint,body):
     url,key=pg_credentials()
-    req=urllib.request.Request(url+'/'+endpoint,data=json.dumps(body,ensure_ascii=False).encode(),headers={'X-API-Key':key,'Content-Type':'application/json'},method='POST')
+    req=urllib.request.Request(url+'/'+endpoint,data=json.dumps(body,ensure_ascii=False).encode(),headers={'X-API-Key':key,'Content-Type':'application/json','User-Agent':'JT-Performance-Central/1.0'},method='POST')
     try:
         with urllib.request.build_opener(operacional.NoRedirect()).open(req,timeout=45) as response:return json.load(response)
     except urllib.error.HTTPError as ex:raise ValueError(f'JT API /{endpoint}: HTTP {ex.code}. Confira a tabela e a permissão de importação.') from None
@@ -391,11 +391,6 @@ def pg_select_reasons(w,m):
     key=str(w) if isinstance(w,str) else iso(w)
     cache_key=('reasons',key,m);cached=shared_get(cache_key)
     if cached is not None:return cached
-    if RENDER_PERSISTENCE:
-        with app.db() as c:rows=[dict(r) for r in c.execute('SELECT week,metric,uid,code,sc_reason,manager_reason,actor FROM meeting_reasons WHERE week=? AND metric=?',(key,m)).fetchall()]
-        for row in rows:row['id']=pg_record_id(key,m,row['uid'],row['code'])
-        shared_set(cache_key,rows)
-        return rows
     sql='SELECT '+','.join(PG_COLUMNS)+' FROM public.'+PG_TABLE+' WHERE week=%s AND metric=%s AND id<>%s'
     db_week=scope_date(key)
     try:rows=operacional.request_rows(sql,[db_week,m,'__schema__'],('id','uid','code','sc_reason','manager_reason'))
@@ -425,41 +420,44 @@ def pg_read_goals(w):
     if cache is not None:cache[key]=rows
     shared_set(('goals',key),rows)
     return rows
+
+def ensure_vm_goal_reason_tables():
+    """Create/upgrade the two VM tables through the authenticated JT API before serving the UI."""
+    goal_sample={k:'' for k in PG_GOAL_COLUMNS}
+    goal_sample.update(id='__schema__',week='',metric='',uid='0',target='',direction='>=',actor='',updated_at='')
+    reason_sample={k:'' for k in PG_COLUMNS}
+    reason_sample.update(id='__schema__',week='',metric='',uid='0',code='',weekly_value='',monthly_value='',target='',minimum='',status='',sc_reason='',manager_reason='',sc_actor='',manager_actor='',updated_at='')
+    pg_import(PG_GOALS,'id',[goal_sample],True)
+    pg_import(PG_TABLE,'id',[reason_sample],True)
+    scope=iso(week(today()))
+    pg_read_goals(scope)
+    pg_select_reasons(scope,'SLA')
+    return True
 def pg_record_id(w,m,uid,code):return f'{str(w) if isinstance(w,str) else iso(w)}|{m}|{uid}|{code}'
 def read_reasons(c,w,m):
     global PG_ERROR
-    rows=pg_select_reasons(w,m)
-    if RENDER_PERSISTENCE:
-        PG_ERROR=''
-        return {(int(row['uid']),str(row['code'])):row for row in rows}
-    remote={}
-    for row in rows:
-        remote[(int(row['uid']),str(row['code']))]=row
-    # Move legacy SQLite notes once; PostgreSQL becomes the source of truth after migration.
-    with app.db() as local:
-        marker=local.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='central_sync' ").fetchone()
-        if not marker:local.execute('CREATE TABLE IF NOT EXISTS central_sync(name TEXT PRIMARY KEY,done INTEGER NOT NULL DEFAULT 0)')
-        migrated=local.execute("SELECT done FROM central_sync WHERE name='reasons_to_postgres'").fetchone()
-        if not migrated or not migrated[0]:
-            legacy=local.execute('SELECT week,metric,uid,code,sc_reason,manager_reason,actor FROM meeting_reasons').fetchall()
-            batch=[]
-            for r in legacy:
-                ident=pg_record_id(date.fromisoformat(r['week']),r['metric'],r['uid'],r['code'])
-                batch.append(dict(zip(PG_COLUMNS,[ident,r['week'],r['metric'],str(r['uid']),r['code'],'','','','','',r['sc_reason'] or '',r['manager_reason'] or '',str(r['actor'] or ''),'',''])))
-            if batch:pg_import(PG_TABLE,'id',batch)
-            local.execute("INSERT INTO central_sync(name,done) VALUES('reasons_to_postgres',1) ON CONFLICT(name) DO UPDATE SET done=1")
-    rows=pg_select_reasons(w,m)
+    key=str(w) if isinstance(w,str) else iso(w)
+    rows=pg_select_reasons(key,m)
     remote={(int(r['uid']),str(r['code'])):r for r in rows}
+    # Import only matching legacy records that do not already exist in the VM.
+    with app.db() as local:
+        legacy=local.execute('SELECT week,metric,uid,code,sc_reason,manager_reason,actor FROM meeting_reasons WHERE week=? AND metric=?',(key,m)).fetchall()
+        batch=[]
+        for r in legacy:
+            ident=pg_record_id(key,m,r['uid'],r['code'])
+            if ident in {str(row.get('id','')) for row in rows}:continue
+            batch.append(dict(zip(PG_COLUMNS,[ident,scope_date(key),m,str(r['uid']),r['code'],'','','','','',r['sc_reason'] or '',r['manager_reason'] or '',str(r['actor'] or ''),'',''])))
+        if batch:
+            pg_import(PG_TABLE,'id',batch)
+            shared_drop(('reasons',key,m))
+            rows=pg_select_reasons(key,m)
     PG_ERROR=''
-    return remote
+    return {(int(r['uid']),str(r['code'])):r for r in rows}
 def goals_for(c,start,end=None):
     global PG_GOAL_ERROR
     scope=period_key(start,end) if end is not None else iso(week(start))
     full_week=end is None or (start==week(start) and end==start+timedelta(days=6))
     goals={k:dict(v) for k,v in week_goals(c,start).items()} if full_week else {}
-    if RENDER_PERSISTENCE:
-        PG_GOAL_ERROR=''
-        return goals
     try:
         rows=pg_read_goals(scope);PG_GOAL_ERROR=''
         remote_ids={str(r['id']) for r in rows}
@@ -546,11 +544,6 @@ def save_pg_goal(w,m,uid,target,actor):
         else:rows[existing]=rec
 def save_pg_reason(c,w,m,uid,code,reason,admin,actor,weekly,monthly,target,minimum,status,expected):
     key=str(w) if isinstance(w,str) else iso(w)
-    if RENDER_PERSISTENCE:
-        rows=pg_select_reasons(key,m);current=next((r for r in rows if int(r['uid'])==uid and str(r['code'])==code),None)
-        field='manager_reason' if admin else 'sc_reason';old=str(current.get(field,'') if current else '')
-        if old!=expected:raise ValueError('Justificativa já alterada no PostgreSQL. Atualize a tela e tente novamente.')
-        return old
     rows=pg_select_reasons(w,m);current=next((r for r in rows if int(r['uid'])==uid and str(r['code'])==code),None)
     field='manager_reason' if admin else 'sc_reason';old=str(current.get(field,'') if current else '')
     if old!=expected:raise ValueError('Justificativa já alterada no PostgreSQL. Atualize a tela e tente novamente.')
@@ -861,7 +854,7 @@ class Portal(original):
                     if raw(g['target'] if g else None)!=f['old'] or (g and g['complete']):raise ValueError('Meta alterada ou encerrada. Atualize a tela.')
                     if g and g['target']!=v and isinstance(g.get('id'),int):c.execute("UPDATE goals SET target=?,direction=?,target_mode='absolute',baseline=NULL,baseline_week=NULL,target_change=NULL WHERE id=?",(v,METRICS[m][1],g['id']))
                     if not g and nxt_start==week(nxt_start) and nxt_end==nxt_start+timedelta(days=6):app.add_goal(c,uid,m,v,iso(nxt_start),iso(nxt_end),None,'Pactuada na reunião',self.u['id'])
-                    if not RENDER_PERSISTENCE:save_pg_goal(next_scope,m,uid,v,self.u['id'])
+                    save_pg_goal(next_scope,m,uid,v,self.u['id'])
                 elif path=='/gravar/limite':
                     if raw(ficha.limits(c,m,w))!=f['old']:raise ValueError('Limite alterado. Atualize a tela.')
                     c.execute('INSERT INTO base_limits(metric,since,value) VALUES(?,?,?) ON CONFLICT(metric,since) DO UPDATE SET value=excluded.value',(m,iso(w),number(f['value'],m)))
@@ -888,6 +881,13 @@ app.Handler=Portal
 app.DB=LOCAL_DB
 app.init()
 with app.db() as c:operacional.init(c)
+if RENDER_PERSISTENCE or REMOTE_PERSISTENCE:
+    try:
+        ensure_vm_goal_reason_tables()
+        print('PostgreSQL da VM: tabelas de metas e justificativas prontas.',flush=True)
+    except Exception as exc:
+        PG_GOAL_ERROR=str(exc);PG_ERROR=str(exc)
+        print(f'PostgreSQL da VM: não foi possível preparar metas/justificativas: {exc}',flush=True)
 with app.db() as c:
     c.executescript("""
     CREATE TABLE IF NOT EXISTS attendance_jt(day TEXT, uid INTEGER REFERENCES users(id), status TEXT CHECK(status IN ('Presente','Ausente')), reason TEXT NOT NULL,actor INTEGER,PRIMARY KEY(day,uid),CHECK(status!='Ausente' OR length(trim(reason))>0));
