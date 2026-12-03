@@ -718,8 +718,20 @@ REFRESH = r"""document.addEventListener('DOMContentLoaded',()=>{
     details.addEventListener('toggle',async()=>{
       if(!details.open||details.dataset.loaded==='1')return;
       const box=details.querySelector('.evidence-content');box.innerHTML='<p class="muted">Consultando os registros da base…</p>';
-      try{const response=await fetch(details.dataset.url,{credentials:'same-origin'});box.innerHTML=await response.text();details.dataset.loaded='1'}
-      catch(error){box.innerHTML='<p class="bad">Falha ao consultar as remessas. Feche e abra para tentar novamente.</p>'}
+      let failure;
+      for(let attempt=0;attempt<2;attempt++){
+        try{
+          const response=await fetch(details.dataset.url,{credentials:'same-origin',cache:'no-store'});
+          const html=await response.text();
+          if(!response.ok)throw new Error('HTTP '+response.status);
+          box.innerHTML=html;details.dataset.loaded='1';return;
+        }catch(error){
+          failure=error;
+          if(attempt===0)await new Promise(resolve=>setTimeout(resolve,700));
+        }
+      }
+      console.error('Falha ao consultar remessas:',failure);
+      box.innerHTML='<p class="bad">A conexão caiu durante a consulta. Feche e abra para tentar novamente.</p>'
     });
   }
   const current=document.querySelector('.indicators .on');if(current)current.parentElement.scrollLeft=Math.max(0,current.offsetLeft-current.parentElement.offsetLeft-55);
