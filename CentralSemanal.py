@@ -1030,8 +1030,20 @@ def import_management_with_fallback():
     try:
         return sync_orlean_management()
     except Exception as exc:
-        print('Gestão Orlean API: sincronização não concluída ('+
-              type(exc).__name__+'). Confira JT_API_URL/JPM_API_URL e JT_API_KEY.',flush=True)
+        message=str(exc)
+        if message.startswith('JT API HTTP '):
+            detail=message.split(' (',1)[0]
+        elif message in ('JT_API_KEY ausente: configure JPM_ENV_FILE ou variável de ambiente.',
+                         'URL JT API inválida.',
+                         'JT API indisponível ou timeout.',
+                         'Resposta inesperada do PostgreSQL.',
+                         'A API não retornou registros da gestão Orlean.',
+                         'A consulta da gestão não encontrou S/C ativos.',
+                         'Conta administradora não encontrada.'):
+            detail=message.split(':',1)[0]
+        else:
+            detail='validação dos registros retornados pela gestão'
+        print('Gestão Orlean API: sincronização não concluída; '+detail+'.',flush=True)
         return 0
 
 if RENDER_PERSISTENCE:
