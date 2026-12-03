@@ -216,6 +216,15 @@ def options(rows,sel):
     return ''.join(f'<option value="{e(v)}" {"selected" if str(v)==str(sel) else ""}>{e(label)}</option>' for v,label in rows)
 def link(**q): return '/?'+e(urlencode(q))
 def delta(v,p,m,current_count=None,previous_count=None):
+    if m in CLAIM_METRICS:
+        if current_count is None or previous_count is None:return '<span class="amber" title="Período anterior sem cobertura">Sem referência</span>'
+        value_change=(v or 0)-(p or 0);count_change=current_count-previous_count
+        tone='bad' if value_change>0 or count_change>0 else ('good' if value_change<0 or count_change<0 else 'amber')
+        count_sign='+' if count_change>0 else ('−' if count_change<0 else '')
+        money_sign='+' if value_change>0 else ('−' if value_change<0 else '')
+        count_text=f'{count_sign}{count_change} ocorrência(s)'
+        money_text=money_sign+fmt(abs(value_change),"Avaria") if value_change else 'R$ 0,00'
+        return f'<span class="{tone}">{count_text} · {money_text}</span>'
     if v is None:return '<span class="amber" title="Sem resultado no período">—</span>'
     if p is None:return '<span class="amber" title="Período anterior sem resultado">Sem referência</span>'
     if m=='5CD':
@@ -224,15 +233,6 @@ def delta(v,p,m,current_count=None,previous_count=None):
         amount=sign+fmt(abs(change),'5CD')
         percent=f'{(100*change/abs(p)):+.1f}%'.replace('.',',') if p else ('novo' if change else '0,0%')
         return f'<span class="{tone}">{amount} pacotes/dia · {percent}</span>'
-    if m in CLAIM_METRICS:
-        value_change=v-p;count_change=(current_count-previous_count) if current_count is not None and previous_count is not None else None
-        bad=value_change>0 or (count_change is not None and count_change>0)
-        good=value_change<0 and (count_change is None or count_change<=0)
-        tone='bad' if bad else ('good' if good else 'amber')
-        count_text=(f'{count_change:+d} ocorrência(s)' if count_change is not None else 'ocorrências sem comparação')
-        money_sign='+' if value_change>0 else ('−' if value_change<0 else '')
-        money_text=money_sign+fmt(abs(value_change),"Avaria") if value_change else 'R$ 0,00'
-        return f'<span class="{tone}">{count_text} · {money_text}</span>'
     if p==0:
         if v==0:return '<span class="amber">0,0%</span>'
         improved=(METRICS[m][1]=='>=' and v>p) or (METRICS[m][1]=='<=' and v<p)
@@ -323,7 +323,7 @@ def outside(v,t,m):
 def base_is_offender(value,previous,target,m,current_count=None,previous_count=None):
     """Volumes e perdas exigem justificativa quando quantidade ou valor aumentam."""
     if m in CLAIM_METRICS:
-        value_up=value is not None and previous is not None and value>previous
+        value_up=current_count is not None and previous_count is not None and (value or 0)>(previous or 0)
         count_up=current_count is not None and previous_count is not None and current_count>previous_count
         return value_up or count_up
     if m in INCREASE_ONLY_METRICS:
@@ -331,10 +331,10 @@ def base_is_offender(value,previous,target,m,current_count=None,previous_count=N
     return outside(value,target,m)
 def base_status_label(value,previous,target,minimum,m,current_count=None,previous_count=None):
     if m in INCREASE_ONLY_METRICS:
+        if m in CLAIM_METRICS and current_count is not None and previous_count is not None:
+            return 'Aumentou · justificar' if ((value or 0)>(previous or 0) or current_count>previous_count) else 'Manteve ou reduziu'
         if value is None:return 'Sem resultado'
         if previous is None:return 'Sem referência'
-        if m in CLAIM_METRICS and current_count is not None and previous_count is not None:
-            return 'Aumentou · justificar' if (value>previous or current_count>previous_count) else 'Manteve ou reduziu'
         return 'Aumentou · justificar' if value>previous else 'Manteve ou reduziu'
     return status_label(value,target,minimum,m)
 def status_code(v,target,minimum,m):
@@ -347,9 +347,13 @@ def metric_components_by_base(u,m,start,end,cache,goal=None):
     if m not in {'1BD','CSAT','5CD'}|CLAIM_METRICS or not cache or not cache[0] or cache[0]['error']:return {}
     row,rows=cache
     try:
-        first=max(start if isinstance(start,date) else date.fromisoformat(str(start)[:10]),date.fromisoformat(str(row['start'])[:10]))
-        last=min(end if isinstance(end,date) else date.fromisoformat(str(end)[:10]),date.fromisoformat(str(row['end'])[:10]),today()-timedelta(days=METRICS[m][2]))
+        period_start=start if isinstance(start,date) else date.fromisoformat(str(start)[:10])
+        period_end=end if isinstance(end,date) else date.fromisoformat(str(end)[:10])
+        cache_start=date.fromisoformat(str(row['start'])[:10]);cache_end=date.fromisoformat(str(row['end'])[:10])
+        eligible_end=min(period_end,today()-timedelta(days=METRICS[m][2]))
+        first=max(period_start,cache_start);last=min(eligible_end,cache_end)
         if last<first:return {}
+        complete_period=cache_start<=period_start and cache_end>=eligible_end
         source=(goal.get('source_snapshot') if goal else None) or u['source_name'] or u['name']
         base_text=(goal.get('bases_snapshot') if goal else None) or u['bases'] or ''
         allowed={x.strip().split(' · ',1)[0] for x in str(base_text).split(',') if x.strip()}
@@ -359,6 +363,8 @@ def metric_components_by_base(u,m,start,end,cache,goal=None):
             if not first<=day<=last or app.norm(str(item.get('sc') or ''))!=owner:continue
             if code and code not in allowed:continue
             slot=raw.setdefault(code,[0.0,0.0]);slot[0]+=float(item.get('n') or 0);slot[1]+=float(item.get('d') or 0)
+        if m in CLAIM_METRICS and complete_period:
+            for code in allowed:raw.setdefault(code,[0.0,0.0])
         out={}
         for code,(n,d) in raw.items():
             if m=='5CD':out[code]={'snapshots':int(round(n)),'n':n,'d':d}
