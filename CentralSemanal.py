@@ -26,6 +26,10 @@ LOCAL_DB=Path(os.environ.get('JPM_DB_PATH',str(ROOT/'jpm.sqlite3')))
 if not (REMOTE_PERSISTENCE or RENDER_PERSISTENCE) and not LOCAL_DB.exists(): sys.exit("Execute na pasta que contém jpm.sqlite3 ou configure a persistência PostgreSQL.")
 sys.path.insert(0,str(ENGINE))
 if (ROOT/".env").exists(): os.environ.setdefault("JPM_ENV_FILE",str(ROOT/".env"))
+# O código operacional antigo usa JPM_API_URL; o Render normalmente guarda JT_API_URL.
+if os.environ.get('JT_API_URL') and not os.environ.get('JPM_API_URL'):
+    os.environ['JPM_API_URL']=os.environ['JT_API_URL']
+
 import app, ficha, operacional, apresentacao
 import persistencia
 from indicadores import METRICS, fmt, e, week, today
@@ -954,6 +958,82 @@ def sync_to_vm(c,changed_tables):
         remote=REMOTE_TABLE_PREFIX+local_name;key=table_map[local_name]
         for offset in range(0,len(rows),100):pg_import(remote,key,rows[offset:offset+100],True)
 
+def sync_orlean_management():
+    """Importa os perfis atuais de Orlean pela JT API e mantém senhas locais no Render."""
+    import importar_gestao_v041 as management
+    required=('codigo','nome','rm','coordenador','supervisor','sc','tipo_sc','situacao')
+    rows=operacional.request_rows(management.SQL,[],required)
+    if not rows:
+        raise ValueError('A API não retornou registros da gestão Orlean.')
+
+    live_names=set()
+    for original in rows:
+        row=dict(original)
+        if app.norm(str(row.get('rm') or '')) != app.norm(app.RM):
+            continue
+        status=app.norm(str(row.get('situacao') or ''))
+        if any(flag in status for flag in ('inativ','desativ','encerrad')):
+            continue
+        code=str(row.get('codigo') or '').strip()
+        if code.endswith('.0') and code[:-2].isdigit():
+            code=code[:-2]
+        override=management.GESTAO_OVERRIDES.get(code)
+        name=(override['sc'] if override else
+              str(row.get('coordenador') or row.get('supervisor') or '').strip())
+        if name and 'darley wallace' not in app.norm(name):
+            live_names.add(app.norm(name))
+    if not live_names:
+        raise ValueError('A consulta da gestão não encontrou S/C ativos.')
+
+    # Reaproveita as validações e correções oficiais do importador atual.
+    management.FOCAIS=frozenset(live_names | {
+        app.norm(name) for name,_,_ in management.GESTAO_LEGACY.values()
+    })
+    profiles,ignored=management.group(rows)
+    if not profiles:
+        raise ValueError('A gestão Orlean não produziu perfis válidos.')
+
+    created=updated_count=unchanged=base_count=0
+    with app.db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        admin=c.execute("SELECT id FROM users WHERE role='admin' AND active=1").fetchone()
+        if not admin:
+            raise ValueError('Conta administradora não encontrada.')
+        current={str(row['username']):row for row in
+                 c.execute("SELECT * FROM users WHERE role='sc'").fetchall()}
+        for login,profile in sorted(profiles.items()):
+            name=profile['name']
+            role=profile['role']
+            bases=', '.join(profile['bases'])
+            base_count+=len(profile['bases'])
+            user=current.get(login)
+            if user:
+                changed=(user['name'],user['job'],user['source_name'],user['bases'],user['active']) != (
+                    name,role,name,bases,1)
+                if changed:
+                    c.execute('UPDATE users SET name=?,job=?,source_name=?,bases=?,active=1 WHERE id=?',
+                              (name,role,name,bases,user['id']))
+                    app.audit(c,admin['id'],'gestao_api_update',user['id'])
+                    updated_count+=1
+                else:
+                    unchanged+=1
+            else:
+                app.add_user(c,login,name,'sc',role,name,bases,app.generated_password())
+                app.audit(c,admin['id'],'gestao_api_create',login)
+                created+=1
+    print(f'Gestão Orlean API: {len(profiles)} S/C, {base_count} vínculos; '
+          f'{created} novos, {updated_count} atualizados, {unchanged} sem alteração; '
+          f'{dict(ignored)}',flush=True)
+    return len(profiles)
+
+def import_management_with_fallback():
+    try:
+        return sync_orlean_management()
+    except Exception as exc:
+        print('Gestão Orlean API: sincronização não concluída ('+
+              type(exc).__name__+'). Confira JT_API_URL/JPM_API_URL e JT_API_KEY.',flush=True)
+        return 0
+
 if RENDER_PERSISTENCE:
     import render_persistence
     # Prepare the PostgreSQL schema and restore data before the web server accepts traffic.
@@ -963,6 +1043,7 @@ if RENDER_PERSISTENCE:
     print('Render PostgreSQL: schema e dados restaurados.',flush=True)
     persistencia.configure_remote_sync(render_persistence.sync)
     persistencia.configure_remote_restore(render_persistence.restore)
+    import_management_with_fallback()
 elif REMOTE_PERSISTENCE:
     restore_from_vm()
     persistencia.configure_remote_sync(sync_to_vm)
