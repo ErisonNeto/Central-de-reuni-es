@@ -956,6 +956,11 @@ def sync_to_vm(c,changed_tables):
 
 if RENDER_PERSISTENCE:
     import render_persistence
+    # Prepare the PostgreSQL schema and restore data before the web server accepts traffic.
+    # The restore routine creates all missing jpm_central_app_* tables idempotently.
+    with app.db() as c:
+        render_persistence.restore(c)
+    print('Render PostgreSQL: schema e dados restaurados.',flush=True)
     persistencia.configure_remote_sync(render_persistence.sync)
     persistencia.configure_remote_restore(render_persistence.restore)
 elif REMOTE_PERSISTENCE:
