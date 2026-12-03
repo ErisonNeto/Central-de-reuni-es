@@ -253,6 +253,15 @@ def valid_week(s):
 def period_label(start,end):return f'{start:%d/%m/%Y} a {end:%d/%m/%Y}'
 def period_key(start,end):
     return iso(start) if start==week(start) and end==start+timedelta(days=6) else iso(start)+'..'+iso(end)
+def next_period(start,end,metric):
+    if metric=='Custo':
+        first=date(start.year,start.month,1)
+        following=date(first.year+(first.month==12),1 if first.month==12 else first.month+1,1)
+        after_following=date(following.year+(following.month==12),1 if following.month==12 else following.month+1,1)
+        return following,after_following-timedelta(days=1)
+    duration=end-start+timedelta(days=1)
+    following=end+timedelta(days=1)
+    return following,following+duration-timedelta(days=1)
 def scope_date(scope):return str(scope).split('..',1)[0]
 def snap(c,u,m,start,goal,cache,end=None):
     finish=end or (start+timedelta(days=6))
@@ -939,19 +948,21 @@ class Portal(original):
             end=next_month-timedelta(days=1)
             prev_end=start-timedelta(days=1)
             prev_start=date(prev_end.year,prev_end.month,1)
-            nxt_start=next_month
-            nxt_next=date(nxt_start.year+(nxt_start.month==12),1 if nxt_start.month==12 else nxt_start.month+1,1)
-            nxt_end=nxt_next-timedelta(days=1)
+            nxt_start,nxt_end=next_period(start,end,m)
         else:
             duration=end-start+timedelta(days=1)
             prev_start=start-duration;prev_end=start-timedelta(days=1)
-            nxt_start=end+timedelta(days=1);nxt_end=nxt_start+duration-timedelta(days=1)
+            nxt_start,nxt_end=next_period(start,end,m)
         w=week(start);meeting_week=w+timedelta(days=7);prev=week(prev_start);nxt=week(nxt_start)
         scope=period_key(start,end);next_scope=period_key(nxt_start,nxt_end)
         ctx=dict(w=iso(w),start=iso(start),end=iso(end),scope=scope,uid=uid,m=m,view=view,weekday=weekday)
         nav=[('geral','Visão geral'),('reuniao','Reunião diária'),('presenca','Presença')]
         out=['<div class="mast"><div><small>Regional Orlean</small><h1>Central de reuniões</h1></div><div class="weekmark">'+e(period_label(start,end))+'</div></div><nav class="primary" aria-label="Navegação principal">'+''.join(f'<a class="{"on" if v==view else ""}" href="{link(**(ctx|{"view":v}))}">{label}</a>' for v,label in nav)+'</nav>']
-        if q.get('ok'):out.append('<p role="status">Registro salvo.</p>')
+        if q.get('ok'):
+            if q.get('meta_salva'):
+                valid_start=valid_day(q.get('vigente_de',''));valid_end=valid_day(q.get('vigente_ate',''))
+                out.append('<p role="status">Meta salva. Vigência: '+e(period_label(valid_start,valid_end))+'.</p>')
+            else:out.append('<p role="status">Registro salvo.</p>')
         out+=['<form class="filters">'+seal('view',view)+seal('m',m)+seal('weekday',weekday),'<label>Data inicial<input type="date" name="start" value="'+iso(start)+'" required></label>','<label>Data final<input type="date" name="end" value="'+iso(end)+'" required></label>']
         if view=='reuniao':out+=['<label>S/C<select name="uid">'+options([(x['id'],x['name']) for x in users],uid)+'</select></label>']
         out+=['<button>Aplicar</button></form><script>'+REFRESH+'</script>']
@@ -1097,7 +1108,7 @@ class Portal(original):
             admin=self.u['role']=='admin';w=valid_week(f['w']);m=f['m']
             start=valid_day(f.get('start',iso(w)));end=valid_day(f.get('end',iso(start+timedelta(days=6))))
             if end<start:raise ValueError('A data final precisa ser igual ou posterior à data inicial.')
-            scope=period_key(start,end);nxt_start=end+timedelta(days=1);nxt_end=nxt_start+(end-start);next_scope=period_key(nxt_start,nxt_end)
+            scope=period_key(start,end);nxt_start,nxt_end=next_period(start,end,m);next_scope=period_key(nxt_start,nxt_end)
             if m not in METRICS:raise ValueError('Indicador inválido.')
             live=None
             if path=='/gravar/justificativa':
@@ -1147,6 +1158,7 @@ class Portal(original):
                     c.execute(f'UPDATE meeting_reasons SET {field}=?,actor=? WHERE week=? AND metric=? AND uid=? AND code=?',(reason,self.u['id'],scope,m,uid,code))
                 else:raise ValueError('Ação inválida.')
                 app.audit(c,self.u['id'],path,f'{w} / {uid} / {m}')
+            if path=='/gravar/meta':ctx.update(meta_salva=1,vigente_de=iso(nxt_start),vigente_ate=iso(nxt_end))
             self.redirect('/?'+urlencode(ctx|dict(ok=1))+('#base-'+__import__('urllib.parse',fromlist=['quote']).quote(f['code'],safe='') if path=='/gravar/justificativa' else ''))
         except (KeyError,ValueError) as exc:self.error(str(exc))
 
