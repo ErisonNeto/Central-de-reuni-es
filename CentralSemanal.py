@@ -90,9 +90,10 @@ def _claim_source_rows(metric,start,end):
     return rows
 
 _operacional_fetch_original=operacional.fetch
-def _operacional_fetch_mesma_fonte(metric,start,end):
+def _operacional_fetch_mesma_fonte(metric,start,end,loader=None):
     if metric in CLAIM_METRICS:return _claim_source_rows(metric,start,end)
-    return _operacional_fetch_original(metric,start,end)
+    if loader is None:return _operacional_fetch_original(metric,start,end)
+    return _operacional_fetch_original(metric,start,end,loader)
 operacional.fetch=_operacional_fetch_mesma_fonte
 
 INCREASE_ONLY_METRICS=UNIQUE_PACKAGE_METRICS|{'5CD'}|CLAIM_METRICS
