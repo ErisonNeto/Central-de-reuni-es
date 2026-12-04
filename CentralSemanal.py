@@ -44,6 +44,57 @@ operacional.SQL['CSAT'] = f'''SELECT r.data_avaliacao::text AS dia,r.semana_id::
 
 UNIQUE_PACKAGE_METRICS={'SEM MOV','Retidos'}
 CLAIM_METRICS={'Avaria','Extravio','PNR'}
+CLAIM_CACHE_SOURCE='j-t-arbitragem-monthly-snapshot-v1'
+
+def _claim_source_rows(metric,start,end):
+    """Agrega arbitragens a partir do mesmo snapshot oficial usado pelo painel de qualidade."""
+    base_url=(os.environ.get('JPM_AVARIA_URL') or os.environ.get('JT_AVARIA_URL') or
+              'https://j-t-avaria-extravio-pnr.onrender.com').strip().rstrip('/')
+    parsed=urllib.parse.urlparse(base_url)
+    if parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError('URL da fonte oficial de arbitragem inválida.')
+    req=urllib.request.Request(base_url+'/api/dados',headers={'Accept':'application/json'},method='GET')
+    with urllib.request.urlopen(req,timeout=90) as response:payload=json.load(response)
+    if not isinstance(payload,dict) or not isinstance(payload.get('rows'),list):
+        raise ValueError('Resposta inválida da fonte oficial de arbitragem.')
+    first=date.fromisoformat(str(start)[:10]);last=date.fromisoformat(str(end)[:10])
+    final={'PROCESSO ENCERRADO','ARBITRAGEM FINALIZADA'}
+    totals={}
+    for item in payload['rows']:
+        if not isinstance(item,dict) or item.get('tipo')!=metric:continue
+        raw_day=str(item.get('fechada_em') or item.get('data') or '')[:10]
+        try:day=date.fromisoformat(raw_day)
+        except ValueError:continue
+        if day<first or day>last:continue
+        status=str(item.get('status') or '').strip().upper()
+        if status not in final:continue
+        financial=str(item.get('situacao_financeira') or '').strip().upper()
+        if financial not in ('','FINALIZADO'):continue
+        code=str(item.get('codigo_base') or '').strip()
+        if not code:continue
+        amount=int(item.get('valor_centavos') or 0)
+        owners={app.norm(str(item.get(field) or '')) for field in ('coordenador','supervisor')}
+        owners.discard('')
+        for owner in owners:
+            key=(day.isoformat(),owner,code)
+            slot=totals.setdefault(key,[0,0])
+            slot[0]+=amount
+            slot[1]+=1
+    rows=[{'dia':day,'semana_id':'','sc':owner,'base':code,
+           'n':centavos/100.0,'d':quantidade,'_source':CLAIM_CACHE_SOURCE}
+          for (day,owner,code),(centavos,quantidade) in totals.items()]
+    # A sentinel makes a legitimate zero-period cache distinguishable from an old SQL cache.
+    if not rows:
+        rows=[{'dia':first.isoformat(),'semana_id':'','sc':'','base':'','n':0.0,'d':0,
+               '_source':CLAIM_CACHE_SOURCE}]
+    return rows
+
+_operacional_fetch_original=operacional.fetch
+def _operacional_fetch_mesma_fonte(metric,start,end):
+    if metric in CLAIM_METRICS:return _claim_source_rows(metric,start,end)
+    return _operacional_fetch_original(metric,start,end)
+operacional.fetch=_operacional_fetch_mesma_fonte
+
 INCREASE_ONLY_METRICS=UNIQUE_PACKAGE_METRICS|{'5CD'}|CLAIM_METRICS
 _original_meeting_metric_snapshot=app.meeting_metric_snapshot
 _UNIQUE_ID_KEYS=("remessa","numero_remessa","codigo_remessa","num_remessa","shipment_id","waybill")
@@ -646,6 +697,9 @@ def byid(users,uid):
 def leitura(c,m,start,end,compare_start=None):
     from datetime import datetime
     row,rows=operacional.cache(c,m)
+    if m in CLAIM_METRICS and (not rows or any(x.get('_source')!=CLAIM_CACHE_SOURCE for x in rows)):
+        # Invalida a antiga série SQL para as reuniões usarem o mesmo snapshot que o painel.
+        row,rows=None,[]
     stale_unique=False
     stale_csat_week=m=='CSAT' and bool(rows) and any(not str(r.get('semana_id') or '').strip() for r in rows)
     query_start=min(start,compare_start or start,date(end.year,end.month,1))
