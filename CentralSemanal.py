@@ -274,7 +274,7 @@ def delta(v,p,m,current_count=None,previous_count=None):
         tone='bad' if value_change>0 or count_change>0 else ('good' if value_change<0 or count_change<0 else 'amber')
         count_sign='+' if count_change>0 else ('−' if count_change<0 else '')
         money_sign='+' if value_change>0 else ('−' if value_change<0 else '')
-        count_text=f'{count_sign}{count_change} ocorrência(s)'
+        count_text=f'{count_sign}{abs(count_change)} ocorrência(s)'
         money_text=money_sign+fmt(abs(value_change),"Avaria") if value_change else 'R$ 0,00'
         return f'<span class="{tone}">{count_text} · {money_text}</span>'
     if v is None:return '<span class="amber" title="Sem resultado no período">—</span>'
