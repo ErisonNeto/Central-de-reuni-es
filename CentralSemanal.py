@@ -798,7 +798,15 @@ REFRESH = r"""document.addEventListener('DOMContentLoaded',()=>{
     });
   }
   const current=document.querySelector('.indicators .on');if(current)current.parentElement.scrollLeft=Math.max(0,current.offsetLeft-current.parentElement.offsetLeft-55);
-  const live=document.querySelector('.live');if(live?.dataset.refreshing==='1'){const retry='indicator-refresh:'+location.pathname+location.search+':'+live.dataset.checkedAt;if(!sessionStorage.getItem(retry)){sessionStorage.setItem(retry,'1');setTimeout(()=>location.reload(),2500)}}
+  const live=document.querySelector('.live');
+  const initialLoading=document.body.innerText.includes('Buscando primeira carga em segundo plano');
+  const retryKey='indicator-refresh:'+location.pathname+location.search;
+  if(!editing&&(initialLoading||live?.dataset.refreshing==='1')){
+    const attempts=Number(sessionStorage.getItem(retryKey)||'0');
+    if(attempts<30){sessionStorage.setItem(retryKey,String(attempts+1));setTimeout(()=>location.reload(),2000)}
+  }else if(!initialLoading&&live?.dataset.refreshing!=='1'){
+    sessionStorage.removeItem(retryKey);
+  }
   setInterval(()=>{if(document.querySelector('.live')&&!editing&&!document.hidden&&!document.querySelector('details[open]')&&!search?.value&&!filter?.value&&!['INPUT','TEXTAREA','SELECT','BUTTON','A'].includes(document.activeElement.tagName))location.reload()},300000);
 });"""
 
