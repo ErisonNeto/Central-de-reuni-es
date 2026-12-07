@@ -327,6 +327,12 @@ def next_period(start,end,metric):
 def scope_date(scope):return str(scope).split('..',1)[0]
 def snap(c,u,m,start,goal,cache,end=None):
     finish=end or (start+timedelta(days=6))
+    # O SLA oficial atribui cada base ao S/C da gestão vigente. Metas antigas
+    # guardam um retrato do perfil, que não deve filtrar a comparação histórica.
+    if m=='SLA' and goal:
+        goal=dict(goal)
+        goal['source_snapshot']=u['source_name'] or u['name']
+        goal['bases_snapshot']=u['bases']
     return cached_snapshot(c,u,m,start,finish,goal,cache)
 def month_period(start,m,end=None):
     if m=='Custo':
