@@ -42,6 +42,16 @@ operacional.SQL['CSAT'] = f'''SELECT r.data_avaliacao::text AS dia,r.semana_id::
       AND COALESCE(r.sc,'') !~* 'darley[[:space:]]+wallace'
     GROUP BY 1,2,3,4'''
 
+# O indicador oficial atribui o SLA pela gestão da base; r.sc pode estar vazio/desatualizado em semanas anteriores.
+operacional.SQL['SLA'] = f'''SELECT r.data_sla::text AS dia,g.sc AS sc,
+    TRIM(r.codigo_base::text) AS base,
+    SUM(r.qtd_no_prazo)::float8 AS n,SUM(r.qtd_a_entregar)::float8 AS d
+    FROM public.sla_resumo_diario r
+    JOIN public.jt_gestao_bases g ON TRIM(r.codigo_base::text)=TRIM(g.base_codigo::text)
+    WHERE r.data_sla BETWEEN %s AND %s AND upper(trim(g.rm))=%s
+      AND {operacional.scope('g')}
+    GROUP BY 1,2,3 HAVING SUM(r.qtd_a_entregar)>0'''
+
 UNIQUE_PACKAGE_METRICS={'SEM MOV','Retidos'}
 CLAIM_METRICS={'Avaria','Extravio','PNR'}
 CLAIM_CACHE_SOURCE='j-t-arbitragem-monthly-snapshot-v1'
